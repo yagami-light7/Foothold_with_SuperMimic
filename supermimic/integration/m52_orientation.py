@@ -97,17 +97,19 @@ def orientation_stats(state, ref, torso, ref_torso):
                 waist_rms_rad=python(rms(state[4][..., WAIST]-ref[4][..., WAIST])))
 
 
-def keypoints(state, kin):
+def keypoints(state, kin, arm=None):
     positions, rotations = kin.forward(*state)[:2]
     indices = kin.tracked_names.index
     chest = indices(ROOT_BODY)
     hand, elbow, shoulder = ([indices(name) for name in names] for names in (HAND_BODIES, ELBOWS, SHOULDERS))
-    return dict(hand=positions[:, hand], hand_R=rotations[:, hand], elbow=positions[:, elbow],
-                shoulder=positions[:, shoulder], torso_p=positions[:, chest], torso_R=rotations[:, chest])
+    return dict(hand=positions[:, hand], hand_R=rotations[:, hand],
+                elbow=positions[:, elbow] if arm is None else arm.elbows(positions, rotations),
+                shoulder=positions[:, shoulder] if arm is None else arm.shoulders(positions, rotations),
+                torso_p=positions[:, chest], torso_R=rotations[:, chest])
 
 
-def posture_signals(state, ref, kin):
-    actual, target = (keypoints(s, kin) for s in (state, ref))
+def posture_signals(state, ref, kin, *, points=None):
+    actual, target = points if points is not None else (keypoints(s, kin) for s in (state, ref))
     signals = dict(root_rpy=euler(state[1]).rad2deg(), reference_rpy=euler(ref[1]).rad2deg(),
                    root_tilt=tilt_angle(state[1], ref[1]).rad2deg(),
                    torso_tilt=tilt_angle(actual['torso_R'], target['torso_R']).rad2deg(),
@@ -141,8 +143,8 @@ def trace_states(trace, motion, end=None):
 
 
 @torch.no_grad()
-def posture_metrics(state, ref, kin, *, segments=None):
-    values, chest, target_chest = posture_signals(state, ref, kin)
+def posture_metrics(state, ref, kin, *, segments=None, points=None):
+    values, chest, target_chest = posture_signals(state, ref, kin, points=points)
     masks = {'all': slice(None)} | (segments or {})
     return {stage: orientation_stats(tuple(x[select] for x in state), tuple(x[select] for x in ref),
                                      chest[select], target_chest[select])

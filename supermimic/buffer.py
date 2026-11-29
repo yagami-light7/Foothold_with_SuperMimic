@@ -133,7 +133,7 @@ class ReplayBuffer:
         out["mask"] = mask
         return out
 
-    def sample_starts(self, B: int, hist: int):
+    def sample_starts(self, B: int, hist: int, *, return_indices=False):
         """Start points for imagination plus the indices of their observation history (oldest first)."""
         age, env = self._sample_indices(B, 0, self.size)
         row = self._row(age)
@@ -153,6 +153,8 @@ class ReplayBuffer:
         if self.static_motion is not None:
             torch._assert_async((hist_d['command_id'] == start['command_id'][:, None]).all(),
                                 '历史观测越过 Episode 边界')
+        if return_indices:
+            return start, hist_d, (row, env, hrows)
         return start, hist_d
 
     def sample_mc_returns(self, B: int, window: int, gamma: float, recent: int):

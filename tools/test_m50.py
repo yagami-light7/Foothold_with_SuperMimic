@@ -262,7 +262,7 @@ def benchmark(root):
     return results
 
 
-def run_smoke(root, envs, *, group=None, resume_test=None, root_tilt=False):
+def run_smoke(root, envs, *, group=None, resume_test=None, root_tilt=False, elbow_position=False):
     config, source = CONFIG, SOURCE
     initial_name, warmup_name, phase = 'initial_b1250.pt', 'after_adaptation.pt', 'adaptation'
     prefix = 'm50-smoke-'
@@ -277,6 +277,11 @@ def run_smoke(root, envs, *, group=None, resume_test=None, root_tilt=False):
 
         config, source = CONFIGS[group], M52_SOURCE
         initial_name, prefix = 'initial_m51_c1500.pt', 'm52-smoke-'
+    if elbow_position:
+        from supermimic.integration.m53_task import CONFIGS, SOURCE as M53_SOURCE
+
+        config, source = CONFIGS[group], M53_SOURCE
+        initial_name, prefix = 'initial_m52_c1000.pt', 'm53-smoke-'
     if resume_test is None:
         resume_test = envs == 8
     with TemporaryDirectory(prefix=prefix, dir='/tmp') as scratch:
@@ -311,8 +316,8 @@ def run_smoke(root, envs, *, group=None, resume_test=None, root_tilt=False):
             assert abs(sum(float(row[f'{name}/replay_fraction']) for name in ('F1','F2','F3')) - 1.) < 1e-5
         if group is not None:
             assert all(float(r['reset_probability']) == .5 and float(r['reset_scale']) == 1. for r in rows)
-            for key, enabled in (('stance_yaw_huber', root_tilt or group != 'a'),
-                                 ('stance_angular_slip', root_tilt or group == 'c')):
+            for key, enabled in (('stance_yaw_huber', root_tilt or elbow_position or group != 'a'),
+                                 ('stance_angular_slip', root_tilt or elbow_position or group == 'c')):
                 assert (float(rows[-1][f'term_{key}_actor_gradnorm']) > 0.) == enabled
                 assert (float(rows[-1][f'{key}_contribution']) < 0.) == enabled
         if root_tilt:
@@ -322,6 +327,12 @@ def run_smoke(root, envs, *, group=None, resume_test=None, root_tilt=False):
             key = 'F2/root_tilt_contribution'
             assert any(float(row[key]) < 0. for row in rows) == (group == 'b')
             assert any(float(row[key]) > 0. for row in rows) == (group == 'c')
+        if elbow_position:
+            assert not equal(last, adapt, 'critic') and last['opt_v']['state']
+            assert float(rows[-1]['term_root_tilt_actor_gradnorm']) > 0.
+            assert (float(rows[-1]['term_elbow_position_actor_gradnorm']) > 0.) == (group == 'b')
+            assert any(float(row['elbow_position_contribution']) < 0. for row in rows) == (group == 'b')
+            assert all(float(row['upright_contribution']) == 0. for row in rows)
         if resume_test:
             with TemporaryDirectory(prefix=prefix, dir='/tmp') as resume:
                 dest = Path(resume)/'checkpoints'
@@ -345,12 +356,16 @@ def run_smoke(root, envs, *, group=None, resume_test=None, root_tilt=False):
                           critic_target_negative_ratio=float(rows[1]['critic_target_negative_ratio']),
                           yaw_grad=float(rows[-1]['term_stance_yaw_huber_actor_gradnorm']),
                           angular_grad=float(rows[-1]['term_stance_angular_slip_actor_gradnorm']))
-        if root_tilt:
+        if root_tilt or elbow_position:
             result.update(tilt_grad=float(rows[-1]['term_root_tilt_actor_gradnorm']),
                           max_reward_delta=max(float(row['reward_sync_max_error']) for row in rows),
                           max_goal_delta=max(float(row['goal_sync_max_error']) for row in rows),
                           joint_speed_max_rad_s=max(float(row['joint_speed_max_rad_s']) for row in rows),
                           joint_limit_excess_rad=max(float(row['joint_limit_excess_rad']) for row in rows))
+        if elbow_position:
+            result.update(elbow_grad=float(rows[-1]['term_elbow_position_actor_gradnorm']),
+                          elbow_contribution=float(rows[-1]['elbow_position_contribution']),
+                          invalid_transitions=0, physics_exceptions=0)
         return result
 
 

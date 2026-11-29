@@ -47,7 +47,7 @@ def pre_states(trace, torch_device):
     starts = to(trace['state'])
     values = dict(states=starts, frame=to(trace['frame']).long(), raw=raw,
                 previous=previous[1:-1], previous2=previous[:-2],
-                target=to(trace['target']), effective=to(trace['effective_action']),
+                  target=to(trace['target']), effective=to(trace['effective_action']), foot=to(trace['foot']),
                 foot_R=to(trace['foot_R']), foot_velocity=to(trace['foot_velocity']), contact=to(trace['contact']))
     if 'foot_angular_velocity' in trace:
         values['foot_angular_velocity'] = to(trace['foot_angular_velocity'])
@@ -134,7 +134,7 @@ def wm_predictions(mdp, wm, traces, stride=10, *, extend=None):
         f = data['frame'][k+1]
         plan = mdp.motion.contact[f]
         mask = plan & data['contact'][k+1]
-        _, angle, speed = mdp.motion.feet(x)
+        sole, angle, speed = mdp.motion.feet(x)
         direct_R = data['foot_R'][k+1]
         yaw, _ = heading_error(angle, direct_R, mdp.foot_axis)
         ids = mdp.motion.foot_indices
@@ -145,7 +145,9 @@ def wm_predictions(mdp, wm, traces, stride=10, *, extend=None):
         tangent = (speed-data['foot_velocity'][k+1])[..., :2]
         _, rp = score(mdp, data, k, x, anchor)
         _, rt = score(mdp, data, k, actual, anchor)
-        metric = dict(yaw_rms_deg=rms(yaw.rad2deg().cpu().numpy()),
+        actual_sole = data['foot'][k+1]
+        metric = dict(foot_position_rmse_m=rms((sole-actual_sole).norm(dim=-1).cpu().numpy()),
+                      yaw_rms_deg=rms(yaw.rad2deg().cpu().numpy()),
                       orientation_rms_deg=rms(rotation_error(angle, direct_R).rad2deg().cpu().numpy()),
                       stance_yaw_rms_deg=rms(yaw[mask].rad2deg().cpu().numpy()),
                       stance_omega_rms_rad_s=rms(omega[mask].cpu().numpy()),
@@ -169,7 +171,8 @@ def phase_masks(mdp, frames):
                 touchdown=near, walking=(frames > 10) & ~near & (t >= mdp.motion.liftoff_time[0]))
 
 
-def bptt_audit(mdp, actor, wm, critic, cfg, traces, *, extra_terms=(), pair_terms=TERMS, extra_channels=None):
+def bptt_audit(mdp, actor, wm, critic, cfg, traces, *, extra_terms=(), pair_terms=TERMS, extra_channels=None,
+               include_mixed=False):
     device = mdp.default_q.device
     parts, f0, previous, previous2, start_q, history = [], [], [], [], [], []
     n = len(JOINT_NAMES)
@@ -226,7 +229,11 @@ def bptt_audit(mdp, actor, wm, critic, cfg, traces, *, extra_terms=(), pair_term
     channels = {name: [JOINT_NAMES.index(f'leg_{side}{i}_joint') for side in 'lr' for i in ids]
                 for name, ids in (('hip_yaw', (3,)), ('ankle', (5, 6)))}
     channels.update(extra_channels or {})
-    for phase, mask in phase_masks(mdp, torch.stack(frames)).items():
+    ticks = torch.stack(frames)
+    phases = phase_masks(mdp, ticks)
+    if include_mixed:
+        phases = {'mixed': torch.ones_like(ticks, dtype=torch.bool)} | phases
+    for phase, mask in phases.items():
         if not bool(mask.any()):
             continue
         sample = mask.any(0)

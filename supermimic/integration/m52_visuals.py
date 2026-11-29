@@ -23,7 +23,7 @@ from .m52_orientation import counterfactual, posture_signals, trace_states
 from .m52_task import OUTPUT, SOURCE
 
 
-def plots(output, traces, rows, labels, mdp, guide, info):
+def plots(output, traces, rows, labels, mdp, guide, info, *, extra_pages=None):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
@@ -95,6 +95,8 @@ def plots(output, traces, rows, labels, mdp, guide, info):
         ax.set(title='Complete footstep rate', ylim=(0., 1.05))
         pdf.savefig(fig)
         plt.close(fig)
+        if extra_pages is not None:
+            extra_pages(pdf, plt)
 
 
 def render(info, arrays, motion, rows, traces, labels, seed, target):

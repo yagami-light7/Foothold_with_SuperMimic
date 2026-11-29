@@ -56,12 +56,22 @@ CORE_CONFIG_KEYS = {
     'hist', 'goal_frames', 'goal_dt', 'lr', 'actor_lr', 'critic_lr', 'gamma', 'lam',
     'action_noise', 'm34_straight_iters', 'm34_eval_every', 'amp', 'seed',
     'motion_obs_mode', 'obs_dim', 'motion_reward_config',
-    'wall_seconds', 'm50_adaptation_iters', 'm51_group', 'm51_critic_warmup', 'm52_group',
+    'wall_seconds', 'm50_adaptation_iters', 'm51_group', 'm51_critic_warmup', 'm52_group', 'm53_group',
 }
 CORE_METRICS = {key: METRICS[key] for key in (
     'wm_loss', 'pi_loss', 'v_loss', 'sim_rew', 'ep_ret_norm', 'ep_len',
     'term_frac', 'pi_gradnorm', 'it_per_s', 'sim_steps',
 )}
+
+M60_METRICS = {k: METRICS[k] for k in ('sim_steps', 'wm_loss', 'pi_loss', 'v_loss', 'ep_len', 'pi_gradnorm',
+                                       'it_per_s', 'imag_rew', 'wall_h', 'lr')} | {
+    'sim_rew': 'Reward/Simulator',
+    'collection_fps': 'Performance/CollectionFPS',
+    'total_fps': 'Performance/TotalFPS',
+    'online_sample_ratio': 'Reference/OnlineSampleRatio',
+    'foot_rmse_m': 'Tracking/FootRMSE_m',
+    'gpu_used_mib': 'Performance/GPUUsedMiB',
+}
 
 
 def read_latest_run(csv_path):
@@ -179,12 +189,16 @@ def sync_run(args, swanlab):
     (run_dir / 'swanlab_sync.pid').write_text(f'{os.getpid()}\n')
     m411 = getattr(args, 'roban_m411', False)
     m50 = getattr(args, 'roban_m50', False)
-    m52 = getattr(args, 'roban_m52', False)
+    m53 = getattr(args, 'roban_m53', False)
+    m60 = getattr(args, 'roban_m60', False)
+    m52 = getattr(args, 'roban_m52', False) or m53
     m51 = getattr(args, 'roban_m51', False) or m52
     multi_reference = m50 or m51
     staged = m411 or multi_reference
     config_path = run_dir / ('config/train.json' if staged else 'args.json')
     csv_path = run_dir / ('logs/train.csv' if staged else 'train_log.csv')
+    if m60:
+        config_path, csv_path = run_dir/'config.json', run_dir/'train.csv'
     deadline = time.monotonic() + args.startup_timeout
     while True:
         try:
@@ -262,7 +276,7 @@ def sync_run(args, swanlab):
                 try:
                     step = int(row['iteration'])
                     if not core_only and extra_path.exists() and code is None and step == max_step: continue
-                    selected_metrics = CORE_METRICS if core_only else METRICS
+                    selected_metrics = M60_METRICS if m60 else CORE_METRICS if core_only else METRICS
                     values = {name: float(row[key]) for key, name in selected_metrics.items()}
                     if not core_only:
                         values.update({name: float(row[key]) for key, name in OPTIONAL_METRICS.items()
@@ -286,6 +300,11 @@ def sync_run(args, swanlab):
                                        'stance_yaw_huber_contribution', 'stance_angular_slip_contribution')
                         if m52:
                             fields += ('upright_quality', 'root_tilt_quality', 'root_tilt_contribution')
+                        if m53:
+                            fields += ('elbow_position_contribution', 'elbow_left_rmse_m', 'elbow_right_rmse_m')
+                            for key in ('elbow_position_contribution', 'term_elbow_position_actor_gradnorm'):
+                                if row.get(key):
+                                    values[f'Elbow/{key}'] = float(row[key])
                         values.update({f'{clip}/{key}': float(row[f'{clip}/{key}'])
                                        for clip in config['clips'] for key in fields if row.get(f'{clip}/{key}')})
                 except (KeyError, TypeError, ValueError):
@@ -323,7 +342,7 @@ def sync_run(args, swanlab):
                 if path.exists():
                     milestones = json.loads(path.read_text())['milestones']
                     for key, row in sorted(milestones.items(), key=lambda pair: pair[1]['iteration']):
-                        key = f'{"m52" if m52 else "m51" if m51 else "m50"}:{key}'
+                        key = f'{"m53" if m53 else "m52" if m52 else "m51" if m51 else "m50"}:{key}'
                         if key in uploaded_evaluations:
                             if uploaded_evaluations[key] != row['checkpoint']:
                                 raise ValueError('已同步的 M5.0 评估检查点发生变化')
@@ -352,6 +371,11 @@ def sync_run(args, swanlab):
                                     metrics[f'{metric}/ChestTiltRMSE_deg'] = posture['torso_tilt_rms_deg']
                                     for side, value in zip(('L', 'R'), posture['hand_world_m_rms'], strict=True):
                                         metrics[f'{metric}/HandWorldRMSE_{side}_m'] = value
+                                if m53 and result['observed'].get('keypoints'):
+                                    points = result['observed']['keypoints']
+                                    for joint in ('elbow', 'hand'):
+                                        for side, value in zip(('L', 'R'), points[joint]['local_rmse_m'], strict=True):
+                                            metrics[f'{metric}/{joint.title()}LocalRMSE_{side}_m'] = value
                         swanlab.log(metrics, step=warmup+row['iteration'])
                         uploaded_evaluations[key] = row['checkpoint']
                         status('running')
@@ -399,6 +423,8 @@ def main():
     variant.add_argument('--roban_m50', action='store_true', help='读取 M5.0 的分阶段 CSV 和冻结策略评估')
     variant.add_argument('--roban_m51', action='store_true', help='读取 M5.1 的分阶段 CSV 及足部周期评估')
     variant.add_argument('--roban_m52', action='store_true', help='读取 M5.2 足部和根部姿态指标')
+    variant.add_argument('--roban_m53', action='store_true', help='读取 M5.3 躯干局部肘部位置和周期评估')
+    variant.add_argument('--roban_m60', action='store_true', help='读取 M6.0 在线训练的连续轮次和 CSV')
     parser.add_argument('--project', default='SuperMimic')
     parser.add_argument('--workspace')
     parser.add_argument('--experiment_name')

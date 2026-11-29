@@ -104,7 +104,7 @@ def video_panels(names, seed, info, data, ref):
 
 def render_video(info, data, motion, output, *, sections=None, panels_from=video_panels,
                  show_hand_errors=False, hold_end_frames=0, banner='Roban F2', panel_clock=False,
-                 elevations=None):
+                 elevations=None, camera_framing=None):
     import mujoco
     from PIL import Image, ImageDraw
 
@@ -158,15 +158,39 @@ def render_video(info, data, motion, output, *, sections=None, panels_from=video
                                      ('frustum_near', 'frustum_bottom', 'frustum_top', 'frustum_center'))
         scale = picture.height / (top - bottom)
         right = np.cross(forward, up)
-        for side, point in enumerate(panel['feet'][frame]):
+        def project(point):
             delta = point - eye
             depth = delta @ forward
             if depth <= near:
-                continue
+                return None
             x = picture.width / 2 + (near * (delta @ right) / depth - center) * scale
             y = (top - near * (delta @ up) / depth) * scale
+            return x, y
+
+        for side, point in enumerate(panel['feet'][frame]):
+            xy = project(point)
+            if xy is None:
+                continue
+            x, y = xy
             markers.ellipse((x-5., y-5., x+5., y+5.), fill=tuple(round(255*c) for c in colors[side]),
                             outline='#16212a', width=2)
+        for name, tracks in panel.get('arm_overlay', {}).items():
+            for side, arm in enumerate(tracks[frame]):
+                projected = [project(point) for point in arm]
+                if any(value is None for value in projected):
+                    continue
+                color = tuple(round(255*c) for c in colors[side])
+                if name == 'reference':
+                    # 浅色虚线是通过当前躯干位姿重投影的参考构型。
+                    for start, end in zip(projected[:-1], projected[1:]):
+                        for fraction in (0., .25, .50, .75):
+                            dash = tuple(tuple(a+(b-a)*k for a, b in zip(start, end))
+                                         for k in (fraction, fraction+.15))
+                            markers.line(dash, fill='#f3f5e9', width=2)
+                else:
+                    markers.line(projected, fill=color, width=3)
+                    for x, y in projected:
+                        markers.ellipse((x-3, y-3, x+3, y+3), fill=color, outline='#14232e')
         return picture
 
     def frame_image(renderer, panels, heading, seed, frame, width, columns, section_times):
@@ -243,7 +267,8 @@ def render_video(info, data, motion, output, *, sections=None, panels_from=video
                 columns = 3 if len(names) > 4 else 2
                 width = (WIDTH - 44 - (columns-1)*14) // columns
                 xy = np.concatenate([panel['state'][:, :2] for panel in panels])
-                camera.lookat[:] = (*((xy.min(0) + xy.max(0))/2), .53)
+                height, camera.distance = (.53, 2.20) if camera_framing is None else camera_framing[section]
+                camera.lookat[:] = (*((xy.min(0) + xy.max(0))/2), height)
                 camera.azimuth = azimuth
                 if elevations is not None:
                     camera.elevation = elevations[section]

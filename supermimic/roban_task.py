@@ -188,6 +188,7 @@ class RobanFootMDP:
     observation_mode='roban_proprio_v1'
     stance_foot_terms = False
     root_tilt_terms = False
+    elbow_position_terms = False
 
     def __init__(self,kin,motion,default_q,goals,cfg=FootRewardConfig(),*,critic_use_body_reference=False,terrain=None):
         self.kin,self.motion,self.default_q,self.goals,self.cfg=kin,motion,default_q,goals,cfg
@@ -497,6 +498,16 @@ class RobanFootMDP:
             if terms:
                 raw['root_tilt'], raw['root_tilt_quality'] = tilt, quality
                 weighted['root_tilt'] = contribution
+        if self.elbow_position_terms and (terms or c.elbow_position):
+            elbow, error = self.elbow_position_reward(p, R, bp, bR, ref, f, command)
+            contribution = elbow * (c.elbow_position * CONTROL_DT)
+            if c.elbow_position:
+                reward = reward + contribution
+            if terms:
+                raw['elbow_position'] = elbow
+                weighted['elbow_position'] = contribution
+                for i, side in enumerate(HAND_SIDES):
+                    prior_terms[f'elbow_{side}_error_sq'] = error[:, i].square()
         if terms:
             zero=torch.zeros_like(reward)
             foot_terms = (*_FOOT_OBJECTIVE_TERMS, 'swing_clearance') if c.swing_aware else _FOOT_OBJECTIVE_TERMS

@@ -31,6 +31,10 @@ class MultiReferenceMDP(F2TrackingMDP):
 
 
 def reference_mdp_type(args):
+    if getattr(args, 'm53_group', None):
+        from .m53_task import ElbowTrackingMDP
+
+        return ElbowTrackingMDP
     if getattr(args, 'm52_group', None):
         from .m52_task import RootTiltMDP
 

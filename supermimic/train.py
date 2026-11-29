@@ -127,6 +127,7 @@ parser.add_argument('--m50_check', action='store_true', help='仅核对 M5.0 生
 parser.add_argument('--m51_group', choices=('a', 'b', 'c'), help='M5.1 足部支撑消融组')
 parser.add_argument('--m51_critic_warmup', type=int, default=0, help='M5.1 冻结 Actor 与 WM 的 Critic 预热轮次')
 parser.add_argument('--m52_group', choices=('a', 'b', 'c'), help='M5.2 根部倾斜消融组')
+parser.add_argument('--m53_group', choices=('a', 'b'), help='M5.3 躯干局部肘关节中心消融组')
 parser.add_argument('--stair_config', help='Opt-in T1.5 audited mixed flat/stair experiment design')
 parser.add_argument('--init_from_flat', help='Explicit Flat -> Stair transfer; source checkpoint is read-only')
 parser.add_argument('--init_from_motion', help='Cross-task Stage 1 initialization; never a resume')
@@ -156,6 +157,7 @@ m411 = args.m411_group is not None
 m50 = args.m50_library is not None
 m51 = args.m51_group is not None
 m52 = args.m52_group is not None
+m53 = args.m53_group is not None
 fresh_run = False
 hand_tracking = m411 or m50
 whole_body = m410 or hand_tracking
@@ -169,12 +171,14 @@ if sum((m48, m49, m410, m411)) > 1 or any(
     parser.error('请选择对应的一组 M4.8 至 M4.11 实验入口')
 if args.m411_critic_warmup and not m411:
     parser.error('Critic 单独预热需要 M4.11 实验入口')
-if not m50 and any((args.m50_check, args.m50_smoke, args.m50_adaptation_iters, args.m50_reference_root, m51, m52)):
+if not m50 and any((args.m50_check, args.m50_smoke, args.m50_adaptation_iters, args.m50_reference_root, m51, m52, m53)):
     parser.error('M5.0 参数需要 --m50_library')
 if args.m51_critic_warmup and not m51:
     parser.error('M5.1 Critic 预热需要对应消融组配置')
 if m52 and args.m51_group != 'c':
     parser.error('M5.2 继承 M5.1-C 的足部奖励配置')
+if m53 and args.m52_group != 'c':
+    parser.error('M5.3 继承 M5.2-C 的根部倾斜奖励配置')
 if m50:
     from supermimic.integration.m50_reference import MANIFEST as M50_MANIFEST, read_manifest as read_m50_manifest
     from supermimic.integration.m50_task import CONFIG as M50_CONFIG, OUTPUT as M50_OUTPUT, TRAIN_CLIPS
@@ -205,6 +209,17 @@ if m50:
             config_path = M52_CONFIGS[args.m52_group]
             config = json.loads(config_path.read_text())
             experiment_dir = M52_OUTPUT / M52_GROUPS[args.m52_group]
+        if m53:
+            from supermimic.integration.m53_task import (CONFIGS as M53_CONFIGS, GRAD_PAIRS as M53_GRAD_PAIRS,
+                GROUPS as M53_GROUPS, OUTPUT as M53_OUTPUT, TERM as M53_TERM, TRANSFER as M53_TRANSFER,
+                expected_config as expected_m53)
+
+            if config != expected:
+                raise ValueError('M5.3 需要冻结的 M5.2-C 配置')
+            expected = expected_m53(config, args.m53_group)
+            config_path = M53_CONFIGS[args.m53_group]
+            config = json.loads(config_path.read_text())
+            experiment_dir = M53_OUTPUT / M53_GROUPS[args.m53_group]
         if (not args.roban_config or Path(args.roban_config).resolve() != config_path.resolve() or config != expected
                 or Path(args.m50_library).resolve() != M50_MANIFEST or args.m4_reference or upper_ablation
                 or args.m46_group or args.m451_source or args.device != 'cuda:0'):
@@ -216,7 +231,7 @@ if m50:
             raise ValueError('M5.0 正式训练清单需要原始 F1、F2、F3')
         output = Path(args.log_dir).resolve()
         if args.m50_smoke:
-            prefix = 'm52-smoke-' if m52 else 'm51-smoke-' if m51 else 'm50-smoke-'
+            prefix = 'm53-smoke-' if m53 else 'm52-smoke-' if m52 else 'm51-smoke-' if m51 else 'm50-smoke-'
             if (output.name != 'checkpoints' or output.parent.parent != Path('/tmp')
                     or not output.parent.name.startswith(prefix) or not output.parent.is_dir()):
                 raise ValueError(f'冒烟输出需要已有 /tmp/{prefix}*/checkpoints')
@@ -425,7 +440,9 @@ try:
             raise ValueError('Roban uses its unified reference/task adapter; S54-only options are incompatible')
         if args.obs_adapter != 'identity' or args.freeze_decoder or args.paired_latent_weight or args.check_foot_gradients or (args.gradient_audit_every and not m43) or args.critic_real_batch:
             raise ValueError('Use Roban foot gradient tests; legacy S54 adapters/audits are incompatible')
-        if m52:
+        if m53:
+            from supermimic.integration.m53_task import ElbowRewardConfig as reward_config_type
+        elif m52:
             from supermimic.integration.m52_task import RootTiltRewardConfig as reward_config_type
         elif m51:
             from supermimic.integration.m51_task import StanceFootRewardConfig as reward_config_type
@@ -577,7 +594,9 @@ else:
 # Record the resolved names, including when all clips or a glob was requested.
 args.clips = list(TRAIN_CLIPS) if m50 else ['F2'] if m4 else [Path(path).stem for path in motion_files]
 if upper_check or args.m50_check:
-    if m52:
+    if m53:
+        phase = f'M5.3-{args.m53_group.upper()}'
+    elif m52:
         phase = f'M5.2-{args.m52_group.upper()}'
     elif m51:
         phase = f'M5.1-{args.m51_group.upper()}'
@@ -736,7 +755,8 @@ if m43:
     args.git_commit = git_sha
 if m46 or m49 or whole_body:
     if m50:
-        source_status_key = 'M52_SOURCE_GIT_STATUS' if m52 else 'M51_SOURCE_GIT_STATUS' if m51 else 'M50_SOURCE_GIT_STATUS'
+        source_status_key = ('M53_SOURCE_GIT_STATUS' if m53 else 'M52_SOURCE_GIT_STATUS' if m52 else
+                             'M51_SOURCE_GIT_STATUS' if m51 else 'M50_SOURCE_GIT_STATUS')
     else:
         source_status_key = f'M4{revision if upper_ablation else 6}_SOURCE_GIT_STATUS'
     args.git_worktree = os.environ.get(source_status_key)
@@ -749,7 +769,7 @@ if whole_body:
 
 def evaluate_m4_checkpoint(checkpoint=None):
     if m50:
-        module = 'm52_evaluation' if m52 else 'm51_evaluation' if m51 else 'm50_evaluation'
+        module = 'm53_evaluation' if m53 else 'm52_evaluation' if m52 else 'm51_evaluation' if m51 else 'm50_evaluation'
         command = [sys.executable, '-m', f'supermimic.integration.{module}', 'periodic',
                    '--out', str(log_path.parent), '--library', args.m50_library,
                    '--reference-root', args.m50_reference_root, '--checkpoint', str(checkpoint or log_path / 'last.pt')]
@@ -820,7 +840,9 @@ if args.resume:
                        and saved_args.get(key) != value]
         checkpoint_transfer = ck.get('transfer_report')
         strategy = (checkpoint_transfer or {}).get('strategy')
-        if m52:
+        if m53:
+            valid_transfer = strategy == M53_TRANSFER
+        elif m52:
             valid_transfer = strategy == M52_TRANSFER
         elif m51:
             valid_transfer = strategy == 'm51_m50_5500_all_models'
@@ -920,7 +942,9 @@ if m411 and not args.resume:
     del source
 
 if m50 and not (args.resume or args.fresh_start):
-    if m52:
+    if m53:
+        from supermimic.integration.m53_task import initialize_m52 as initialize_multi
+    elif m52:
         from supermimic.integration.m52_task import initialize_m51 as initialize_multi
     elif m51:
         from supermimic.integration.m51_task import initialize_m50 as initialize_multi
@@ -1302,6 +1326,8 @@ def policy_update(audit_gradients=False, *, critic_only=False):
                                       swing_orientation=heads['swing_orientation_contribution'])
                 if m52:
                     objectives['root_tilt'] = heads['root_tilt_contribution']
+                if m53:
+                    objectives[M53_TERM] = heads[f'{M53_TERM}_contribution']
             else:
                 objectives={k:v for k,v in heads.items() if k.endswith('_contribution')}
                 objectives.update(base_height=heads['base_height']*task_cfg.w_base_height*.02,
@@ -1313,6 +1339,8 @@ def policy_update(audit_gradients=False, *, critic_only=False):
                 pairs += M51_GRAD_PAIRS
             if m52:
                 pairs += M52_GRAD_PAIRS
+            if m53:
+                pairs += M53_GRAD_PAIRS
             part_grads = {'bootstrap': bg}
             for key,values in objectives.items():
                 objective=-(disc*c_t.detach()*values.view(HZ,B)).sum(0).mean()
@@ -1469,6 +1497,10 @@ with launch_simulation(sim_cfg, args):
                 from supermimic.integration.m52_task import RootTiltSim, TiltTrainingStats
 
                 sim_type, stats_type = RootTiltSim, TiltTrainingStats
+            if m53:
+                from supermimic.integration.m53_task import ElbowTrainingStats
+
+                stats_type = ElbowTrainingStats
             env = sim_type(sim_cfg, args.num_envs, motion, mdp, gamma=args.gamma, goals=goals,
                            seed=args.seed, iteration=start_it + 1)
             if args.resume:
@@ -1667,7 +1699,8 @@ with launch_simulation(sim_cfg, args):
             return
         if m4:
             if initial:
-                initial_name = ('initial_m51_c1500.pt' if m52 else 'initial_m50_5500.pt' if m51 else
+                initial_name = ('initial_m52_c1000.pt' if m53 else 'initial_m51_c1500.pt' if m52 else
+                                'initial_m50_5500.pt' if m51 else
                                 'initial_b1250.pt' if m50 and transfer_report else 'initial.pt')
                 atomic_save(ckpt, log_path / initial_name)
                 return
@@ -1727,6 +1760,8 @@ with launch_simulation(sim_cfg, args):
             reward_metric_names += ('upper_action_smoothness', 'upper_action_smoothness_contribution')
         if m51:
             reward_metric_names += ('m50_reward', *(term+'_contribution' for term in M51_TERMS))
+        if m53:
+            reward_metric_names += (f'{M53_TERM}_contribution',)
         rms_names = ('root_xy_rmse_m', 'root_orientation_rmse_deg', 'action_rate_rms')
         stats.update({name: [] for name in (*reward_metric_names, *rms_names)})
         wm_metric_names = tuple(f'{name}_{k}' for name in ('wm_error', 'wm_foot_rmse', 'wm_reward_bias') for k in (1, 4, 8))
@@ -1805,6 +1840,10 @@ with launch_simulation(sim_cfg, args):
                            *(f'grad_cosine_{left}_{right}' for left, right in M52_GRAD_PAIRS))
             grad_metric_names += tilt_audits
             m43_columns += clip_stats.root_columns + tilt_audits
+        if m53:
+            elbow_audits = (f'term_{M53_TERM}_actor_gradnorm', *(f'grad_cosine_{a}_{b}' for a, b in M53_GRAD_PAIRS))
+            grad_metric_names += elbow_audits
+            m43_columns += (*clip_stats.elbow_columns, *elbow_audits)
     # Replay is deliberately not checkpointed. Refill it on resume as well as on
     # the first run; otherwise sampling the fresh empty buffer fails immediately.
     # Fresh replay after resume: refill, then a short WM-only recovery before Actor updates.
@@ -2000,7 +2039,8 @@ with launch_simulation(sim_cfg, args):
                         if args.m4_eval_every and not STOP_REQUESTED:
                             evaluate_m4_checkpoint(log_path / 'after_adaptation.pt')
                     elif m52:
-                        print(f'M5.2-{args.m52_group.upper()} Critic 预热完成 | {critic_warmup_done} 轮', flush=True)
+                        name = f'M5.3-{args.m53_group.upper()}' if m53 else f'M5.2-{args.m52_group.upper()}'
+                        print(f'{name} Critic 预热完成 | {critic_warmup_done} 轮', flush=True)
                     elif m51:
                         print(f'M5.1-{args.m51_group.upper()} Critic 预热完成 | {critic_warmup_done} 轮', flush=True)
                     else:

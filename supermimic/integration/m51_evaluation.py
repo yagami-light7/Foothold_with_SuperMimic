@@ -21,7 +21,7 @@ from .m51_task import GROUPS, OUTPUT, SOURCE
 
 
 def evaluate_cases(args, checkpoint, cases, *, split='train', seeds=DEFAULT_SEEDS, resets=None,
-                   arrays=None, prefix='', measure=None):
+                   arrays=None, prefix='', measure=None, on_clip_complete=None, nominal_seeds=DEFAULT_SEEDS):
     resets = {} if resets is None else resets
     for item in read_manifest(args.library)[split]:
         clip = item['clip_id']
@@ -33,7 +33,7 @@ def evaluate_cases(args, checkpoint, cases, *, split='train', seeds=DEFAULT_SEED
         guide = read_guide_heading(root/item['file_path'])
         with scene_for(args, checkpoint, item, split) as (env, actor, sensors, solver):
             for seed in pending:
-                trace, row = trial(env, actor, sensors, solver, seed, perturb=seed not in DEFAULT_SEEDS)
+                trace, row = trial(env, actor, sensors, solver, seed, perturb=seed not in nominal_seeds)
                 initial = trace['state'][0]
                 np.testing.assert_allclose(initial, resets.setdefault((clip, seed), initial), atol=1e-7, rtol=0.)
                 if row['termination'] in INVALID_TERMINATIONS:
@@ -53,6 +53,8 @@ def evaluate_cases(args, checkpoint, cases, *, split='train', seeds=DEFAULT_SEED
                 print(f'{checkpoint.name} {clip}/{seed} {row["consecutive_planned_touchdowns"]}/'
                       f'{len(row["footsteps"])}，{row["termination"]}', flush=True)
         torch.cuda.empty_cache()
+        if on_clip_complete is not None:
+            on_clip_complete()
 
 
 def summarize_foot(cases, seeds):
@@ -65,6 +67,9 @@ def summarize_foot(cases, seeds):
             metrics['observed']['posture'] = mean_metrics([row['posture'] for row in rows])
             metrics['completed']['posture'] = mean_metrics([row['posture'] for row in rows if trial_ok(row)])
             metrics['matched_touchdowns'] = sum(row['matched_touchdowns'] for row in rows)
+        if all('keypoints' in row for row in rows):
+            metrics['observed']['keypoints'] = mean_metrics([row['keypoints'] for row in rows])
+            metrics['completed']['keypoints'] = mean_metrics([row['keypoints'] for row in rows if trial_ok(row)])
     return summary
 
 

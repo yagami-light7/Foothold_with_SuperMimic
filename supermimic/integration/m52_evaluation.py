@@ -70,41 +70,42 @@ def rank(nominal, perturb=None, *, tilt_first=False):
     return successful + survives + (accepted_contact, *quality_score, *root, *local)
 
 
-def periodic(args):
+def periodic(args, *, groups=GROUPS, transfer=TRANSFER, group_field='m52_group',
+             measure=measure_posture, score=rank):
     out = args.out/'evaluation'
     path = out/'results.json'
     out.mkdir(parents=True, exist_ok=True)
     info = json.loads(path.read_text()) if path.is_file() else dict(milestones={})
     saved = torch.load(args.checkpoint, map_location='cpu', mmap=True, weights_only=False)
-    group, iteration = saved['args']['m52_group'], saved['iteration']
-    assert args.out.name == GROUPS[group] and saved['transfer_report']['strategy'] == TRANSFER
+    group, iteration = saved['args'][group_field], saved['iteration']
+    assert args.out.name == groups[group] and saved['transfer_report']['strategy'] == transfer
     frozen = args.out/'checkpoints'/f'iter_{iteration:04d}.pt'
     if iteration not in (500, 1000, 1500, 2000) or not frozen.samefile(args.checkpoint):
         raise ValueError('周期评估需要该组正式里程碑的冻结检查点')
     key = str(iteration)
     if key not in info['milestones']:
         rows = {}
-        evaluate_cases(args, frozen, rows, measure=measure_posture)
+        evaluate_cases(args, frozen, rows, measure=measure)
         info['milestones'][key] = dict(iteration=iteration, checkpoint=str(frozen), rows=rows,
                                      nominal=summarize_foot(rows, DEFAULT_SEEDS))
-    ranks = dict(zip(ALIASES, (lambda row: rank(row['nominal']),
-                              lambda row: rank(row['nominal'], tilt_first=True)), strict=True))
+    ranks = dict(zip(ALIASES, (lambda row: score(row['nominal']),
+                              lambda row: score(row['nominal'], tilt_first=True)), strict=True))
     publish_periodic(out, info, ranks)
     for clip, row in info['milestones'][key]['nominal'].items():
         print(f'{clip} {row["complete"]}/{row["attempts"]}，'
               f'Tilt RMSE {row["observed"]["posture"]["all"]["tilt_rms_deg"]:.2f}°', flush=True)
 
 
-def paired_windows(args, cases, arrays, split, seeds):
+def paired_windows(args, cases, arrays, split, seeds, *, source=SOURCE, mdp_type=None, measure=measure_posture):
     table = 'seen' if split == 'train' else 'heldout'
-    saved = torch.load(SOURCE, map_location='cpu', mmap=True, weights_only=False)
+    saved = torch.load(source, map_location='cpu', mmap=True, weights_only=False)
     kin = RobotKinematics('cpu')
     end = {}
     for item in read_manifest(args.library)[split]:
         clip = item['clip_id']
         records = {key: value[table][clip] for key, value in cases.items()}
         motion = load_clip(item, kin, 'cpu', args.reference_root, split)
-        mdp = frozen_task(kin, motion, saved)
+        mdp = frozen_task(kin, motion, saved) if mdp_type is None else frozen_task(kin, motion, saved, mdp_type)
         root = args.reference_root if split == 'train' else REPO
         guide = read_guide_heading(root/item['file_path'])
         end[clip] = {}
@@ -137,7 +138,7 @@ def paired_windows(args, cases, arrays, split, seeds):
                     sample['stance'] = contact_metrics(trace, sample, mdp, guide)
                 else:
                     sample.update(foot_position_rmse_m=None, root_xy_rmse_m=None, stance={})
-                sample.update(measure_posture(trace, row, mdp, diagnose=False))
+                sample.update(measure(trace, row, mdp, diagnose=False))
                 row['common'] = {key: value for key, value in sample.items() if key not in ('steps', 'footsteps')}
     return end
 
@@ -167,14 +168,18 @@ def final(args):
         iterations = sorted({prior[key] for key in ALIASES} | {2000})
         by_group[group] = {f'{group}{it}': directory/'checkpoints'/f'iter_{it:04d}.pt' for it in iterations}
     sources = {'m51': SOURCE} | dict(chain.from_iterable(group.items() for group in by_group.values()))
-    twins = dict(arrays=arrays, resets=resets, measure=measure_posture)
+
+    def save_progress():
+        # 每条参考完成后更新同一归档，重启后沿用已保存的试次。
+        save_archive(archive, info, arrays)
+
+    twins = dict(arrays=arrays, resets=resets, measure=measure_posture, on_clip_complete=save_progress)
     try:
         for name, source in sources.items():
             case = cases.setdefault(name, dict(checkpoint=str(source), seen={}))
             if case['checkpoint'] != str(source):
                 raise ValueError('候选的冻结权重路径发生改变')
             evaluate_cases(args, source, case['seen'], seeds=SELECT, prefix=name, **twins)
-            save_archive(archive, info, arrays)
         info['selection_windows_s'] = paired_windows(args, cases, arrays, 'train', SELECT)
         for case in cases.values():
             case['nominal'] = summarize_foot(case['seen'], DEFAULT_SEEDS)
@@ -205,7 +210,7 @@ def final(args):
             case['new_unseen_perturb'] = summarize_foot(case['heldout'], NEW_SEEDS)
         info['complete'] = True
     finally:
-        save_archive(archive, info, arrays)
+        save_progress()
     print('三组选定权重', info['winners'], '预锁定新种子', NEW_SEEDS, flush=True)
 
 

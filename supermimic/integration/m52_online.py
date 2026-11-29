@@ -40,7 +40,7 @@ def load_policy(path, root, device):
     return Namespace(pi=pi, hist=params.hist), ck, params, motion, task
 
 
-def spatial(data, end, kin):
+def spatial(data, end, kin, *, analyze=None):
     # 位置 FK 无需速度。连续段另比较前后等长窗口的实际根部倾斜。
     if end < 1:
         return {}
@@ -50,12 +50,16 @@ def spatial(data, end, kin):
     state = (actual[0], actual[1], zeros, zeros, actual[2], torch.zeros_like(actual[2]))
     ref = (target[0], target[1], zeros, zeros, target[2], torch.zeros_like(target[2]))
     width = min(round(5/CONTROL_DT), max(1, end//2))
-    tilt = posture_metrics(state, ref, kin, segments=dict(early=slice(0, width), late=slice(-width, None)))
+    segments = dict(early=slice(0, width), late=slice(-width, None))
+    if analyze is None:
+        tilt, additional = posture_metrics(state, ref, kin, segments=segments), {}
+    else:
+        tilt, additional = analyze(state, ref, kin, segments)
     row = tilt['all']
     values = {key: row[key] for key in ('tilt_rms_deg', 'hand_world_m_rms', 'hand_root_local_m_rms', 'rpy_rmse_deg')}
     values.update(early_tilt_deg=tilt['early']['tilt_rms_deg'], late_tilt_deg=tilt['late']['tilt_rms_deg'],
                   roll_range90_deg=row['angles']['range90_deg'][0], pitch_range90_deg=row['angles']['range90_deg'][1])
-    return values
+    return values | additional
 
 
 def scenarios():
@@ -68,7 +72,7 @@ def scenarios():
 
 
 @torch.no_grad()
-def run_pair(paths, root, batches):
+def run_pair(paths, root, batches, *, spatial_metrics=spatial):
     from isaaclab.app import launch_simulation
     from roban_motion.m3_11 import PROJECT, setup
     from roban_motion.m312_rollout import _warmup
@@ -108,7 +112,7 @@ def run_pair(paths, root, batches):
                 row = _evaluate(track, run, length, name, seed, 'M3.13 R2', ck['iteration'])
                 row.update(policy=version, checkpoint=str(path))
                 observed = round(row['seconds']/CONTROL_DT)
-                row.update(spatial(track, observed, cpu_kin))
+                row.update(spatial_metrics(track, observed, cpu_kin))
                 paired.setdefault(name, []).append((row, track, observed))
                 print(f'{version} {name} {row["actual_touchdowns"]}/{row["planned_touchdowns"]} 落脚，'
                       f'存活 {row["seconds"]:.2f}/{row["duration_s"]:.2f} s', flush=True)
@@ -118,9 +122,19 @@ def run_pair(paths, root, batches):
             common = min(n for _, _, n in pair)
             for row, track, n in pair:
                 row['common_seconds'] = common*CONTROL_DT
-                row.update({f'common_{key}': value for key, value in spatial(track, common, cpu_kin).items()})
+                row.update({f'common_{key}': value for key, value in spatial_metrics(track, common, cpu_kin).items()})
                 rows.append(row)
     return rows
+
+
+def write_results(destination, rows):
+    with TemporaryDirectory(dir=destination.parent) as scratch:
+        tmp = Path(scratch)/destination.name
+        with tmp.open('w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
+            writer.writeheader()
+            writer.writerows(rows)
+        tmp.replace(destination)
 
 
 def main():
@@ -141,14 +155,7 @@ def main():
         parser.error('在线正式回归需要已训练的 M5.2 联合检查点')
     torch.set_num_threads(2)
     rows = run_pair({'M5.1-C1500': SOURCE, 'M5.2': args.checkpoint.resolve()}, args.reference_root, scenarios())
-    destination = args.out/'online_regression.csv'
-    with TemporaryDirectory(dir=destination.parent) as scratch:
-        tmp = Path(scratch)/destination.name
-        with tmp.open('w', newline='') as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(key for row in rows for key in row)))
-            writer.writeheader()
-            writer.writerows(rows)
-        tmp.replace(destination)
+    write_results(args.out/'online_regression.csv', rows)
 
 
 if __name__ == '__main__':

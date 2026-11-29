@@ -1,0 +1,17 @@
+{
+  "source": "outputs/m5_2/c_replace_upright/checkpoints/iter_1000.pt",
+  "source_iteration": 1000,
+  "elbow_position": 0.0,
+  "num_envs": 256,
+  "seed": 0,
+  "online_probability": 1.0,
+  "adaptation_iterations": 500,
+  "first_joint_budget": 500,
+  "joint_iterations": 2000,
+  "actor_lr": 0.00005,
+  "wm_lr": 0.0002,
+  "critic_lr": 0.0002,
+  "checkpoint_every": 250,
+  "short_evaluation_every": 250,
+  "long_evaluation_every": 500
+}
