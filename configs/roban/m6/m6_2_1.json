@@ -1,0 +1,7 @@
+{
+  "long_probability": 0.5,
+  "long_duration_s": [12.0, 20.0],
+  "duration_seed_offset": 62101,
+  "joint_iterations": 1000,
+  "max_joint_iterations": 2000
+}

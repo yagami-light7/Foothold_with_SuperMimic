@@ -44,13 +44,17 @@ def git_state(root, label):
     return dict(path=str(root), commit=commit, working_tree=working_tree.splitlines())
 
 
-def provenance(directory, effective, collector):
-    from .m61_evaluation import protocol
+def provenance(directory, effective, collector, *, evaluation_protocol=None, checksums=True,
+               launcher='run_m61_training.sh'):
+    if evaluation_protocol is None:
+        from .m61_evaluation import protocol as evaluation_protocol
 
     imported = Path(m313_temporal.__file__).resolve()
     generator = imported.parents[1]
 
     def checksum(path):
+        if not checksums:
+            return dict(path=str(path))
         with path.open('rb') as stream:
             return dict(path=str(path), sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
 
@@ -67,7 +71,7 @@ def provenance(directory, effective, collector):
                     for path in sorted((checkout/folder).rglob('*')):
                         if path.is_file() and path.suffix in ('.py', '.json', '.yaml', '.yml'):
                             output.add(path, arcname=f'{project}/{path.relative_to(checkout)}')
-            for name in ('run_m61_training.sh', 'sync_swanlab.py'):
+            for name in dict.fromkeys(('run_m61_training.sh', launcher, 'sync_swanlab.py')):
                 output.add(REPO/'tools'/name, arcname=f'supermimic/tools/{name}')
         temporary.replace(archive)
     return dict(repositories=repositories, generator_module=str(imported), source_archive=archive.name,
@@ -75,7 +79,7 @@ def provenance(directory, effective, collector):
                 motion_prior=checksum(generator/configuration()['prior']),
                 model_asset=dict(robot=ROBOT_ID, mjcf=str(SOURCE_MJCF.resolve()), urdf=str(URDF_PATH.resolve()),
                                  sim_mjcf_version=effective['physical_contract']['sim_mjcf_sha256']),
-                host_command=os.getenv('M61_COMMAND'), python_command=sys.argv, evaluation=protocol(),
+                host_command=os.getenv('M61_COMMAND'), python_command=sys.argv, evaluation=evaluation_protocol(),
                 swanlab=dict(mode='independent', initial_status='not_started'),
                 offline_bank=collector.bank_details)
 

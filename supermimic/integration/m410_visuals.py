@@ -104,7 +104,7 @@ def video_panels(names, seed, info, data, ref):
 
 def render_video(info, data, motion, output, *, sections=None, panels_from=video_panels,
                  show_hand_errors=False, hold_end_frames=0, banner='Roban F2', panel_clock=False,
-                 elevations=None, camera_framing=None):
+                 elevations=None, camera_framing=None, follow_reference=False):
     import mujoco
     from PIL import Image, ImageDraw
 
@@ -141,11 +141,12 @@ def render_video(info, data, motion, output, *, sections=None, panels_from=video
         renderer.update_scene(robot.data, camera=camera, scene_option=options)
         scene = renderer.scene
         box, cyl = mujoco.mjtGeom.mjGEOM_BOX, mujoco.mjtGeom.mjGEOM_CYLINDER
-        add(scene, box, (4., 4., .006), (0., 0., -.006), floor)
+        gx, gy = np.round(camera.lookat[:2]*4)/4 if follow_reference else (0., 0.)
+        add(scene, box, (4., 4., .006), (gx, gy, -.006), floor)
         for value in np.arange(-2.5, 3., .25):
             shade = (.28, .34, .40, 1.)
-            add(scene, box, (4., .001, .0003), (0., value, .0003), shade)
-            add(scene, box, (.001, 4., .0003), (value, 0., .0003), shade)
+            add(scene, box, (4., .001, .0003), (gx, gy+value, .0003), shade)
+            add(scene, box, (.001, 4., .0003), (gx+value, gy, .0003), shade)
         for xyz, side in zip(panel.get('targets', targets), panel.get('sides', sides)):
             add(scene, cyl, (.035, .001, .001), (*xyz[:2], .0014), (*colors[side], .9))
             add(scene, cyl, (.028, .001, .001), (*xyz[:2], .0026), floor)
@@ -275,6 +276,10 @@ def render_video(info, data, motion, output, *, sections=None, panels_from=video
                 model.vis.global_.offwidth, model.vis.global_.offheight = width, 371
                 with mujoco.Renderer(model, height=371, width=width) as renderer:
                     for frame in range(0, len(section_times), 2):
+                        if follow_reference:
+                            # 所有策略共用参考平移轨迹与同一相机朝向。
+                            target = panels[0]['state']
+                            camera.lookat[:2] = target[min(frame, len(target)-1), :2]
                         pixels = frame_image(renderer, panels, heading, seed, frame, width, columns,
                                              section_times).tobytes()
                         encoder.stdin.write(pixels)

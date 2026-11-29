@@ -77,6 +77,19 @@ def state_error_floor(device):
                         [.003]*len(JOINT_NAMES)+[.05]*len(JOINT_NAMES), device=device)
 
 
+def episode_flags(frame, limit, finite, fall, manual):
+    reached = frame >= limit
+    natural = reached & finite & ~fall
+    truncated = ((reached & ~finite) | manual) & ~fall & ~natural
+    return natural, truncated, fall | natural | truncated
+
+
+def reference_end_tick(provider, clips):
+    end = provider.bank.final_tick(clips)
+    # 连续行走的时限只用于限制真实采样窗口，价值目标仍从末状态 Bootstrap。
+    return torch.where(provider.finite[clips], end, torch.iinfo(end.dtype).max)
+
+
 class OnlineLearner(Learner):
     def __init__(self, task, ck, pars, config):
         pars.lr, pars.critic_lr, pars.actor_lr = config['wm_lr'], config['critic_lr'], config['actor_lr']
@@ -104,7 +117,7 @@ class OnlineLearner(Learner):
         err = torch.stack(errors, 1)
         return (err*window['mask']).sum()/len(err)
 
-    def sample(self, replay, snapshots, batch=None):
+    def sample(self, replay, snapshots, batch=None, *, record=False, actor=True):
         goal_count = batch or self.config.pi_batch
         starts, histories, tickets = [], [], []
         have = 0
@@ -126,6 +139,8 @@ class OnlineLearner(Learner):
                 ticket = snapshots.load(row, env)
                 s, h = cat(starts), cat(histories)
                 torch._assert_async((ticket.first == s['f']).all(), 'Replay 采集时钟与快照不符')
+                if record and self.sample_audit is not None:
+                    self.sample_audit('actor', ticket.clip, index=(row, env), actor=actor)
                 return s, h, ticket
         raise RuntimeError('没有足够的本 Episode 内 16 步想象起点')
 
@@ -198,7 +213,10 @@ class OnlineLearner(Learner):
                     window = sampled
                 else:
                     window, index = sampled
-                    self.sample_audit('wm', snapshots.keys[index][..., 2], window['mask'])
+                    keys = snapshots.keys[index]
+                    torch._assert_async(((keys[..., 1] == keys[:, :1, 1]) | (window['mask'] == 0)).all(),
+                                        'WM 有效窗跨越在线 Episode')
+                    self.sample_audit('wm', keys[..., 2], window['mask'], index=index)
                 w = self.world_loss(window)
                 self.optimizers['wm'].zero_grad(set_to_none=True)
                 torch._assert_async(w.isfinite(), 'WM Loss 非有限')
@@ -206,15 +224,13 @@ class OnlineLearner(Learner):
                 wn = torch.nn.utils.clip_grad_norm_(self.wm.parameters(), 1., error_if_nonfinite=True)
                 self.optimizers['wm'].step()
         with timing.phase('snapshot_read'):
-            start, history, ticket = self.sample(replay, snapshots)
-            if self.sample_audit is not None:
-                self.sample_audit('actor', ticket.clip)
+            start, history, ticket = self.sample(replay, snapshots, record=True, actor=actor)
         self.wm.requires_grad_(False)
         self.critic.requires_grad_(False)
         metrics = {}
         try:
             with timing.phase('actor_bptt'), torch.set_grad_enabled(actor):
-                end = snapshots.provider.bank.final_tick(ticket.clip)
+                end = reference_end_tick(snapshots.provider, ticket.clip)
                 loss, x, r, d, immediate, bootstrap = self.simulation(start, history, ticket, end)
                 torch._assert_async(loss.isfinite(), 'Actor Loss 非有限')
                 pn = loss.new_zeros(())
@@ -302,7 +318,7 @@ class Collector:
             self.torque_probe = SolverReadback(sim)
         self.reset(runtime.provider.envs)
 
-    def record_transition(self, ticket, f, end, fall, terms):
+    def record_transition(self, ticket, f, end, fall, terms, *, timeout=None):
         self.counts.scatter_add_(0, ticket.clip, torch.ones_like(f))
 
     @torch.no_grad()
@@ -347,15 +363,15 @@ class Collector:
             af = unflatten_state(saved)
             reward, terms = task.reward(af, f+1, raw, previous, terms=True, command=ticket, ep_step=f+1, **context)
             torch._assert_async(saved.isfinite().all() & reward.isfinite().all(), 'M6.0 状态或真实 Reward 非有限')
-            end = f+1 >= self.ref.lengths[ticket.clip]
             fall = task.termination(after, f+1)
             manual = (ticket.envs == 0) & force_reset
-            reset = fall | end | manual
+            end, timeout, reset = episode_flags(f+1, self.ref.lengths[ticket.clip],
+                                               self.ref.finite[ticket.clip], fall, manual)
         with t.phase('snapshot_publish'):
             row = self.replay.ptr
             self.snapshots.add(ticket)
             self.replay.add(dict(s=flatten_state(before), s1=saved, f=f, ep_step=f, xi=xi, a=raw,
-                                 a_prev=previous, r=reward, term=fall, done=reset, timeout=manual, **fields))
+                                 a_prev=previous, r=reward, term=fall, done=reset, timeout=timeout, **fields))
         if audit:
             with t.phase('independent_replay_audit'):
                 restored = self.snapshots.load(torch.full_like(f, row), ticket.envs)
@@ -370,14 +386,14 @@ class Collector:
             wm = self.learner.wm
             wm.in_norm.update(wm.inputs(before, fields['a_exec'], normalize_xi(xi)))
             wm.out_norm.update(wm.targets(before, af))
-            self.record_transition(ticket, f, end, fall, terms)
+            self.record_transition(ticket, f, end, fall, terms, timeout=timeout)
             if self.torque_probe is None:
                 torque = (task.kp*(pd-after[4])-task.kd*after[5]).abs() >= task.effort
             else:
                 probe = self.torque_probe
                 torque = probe.torque[:, probe.dofs].abs() >= .98*task.effort
             dq = torch.maximum(task.kin.q_lo-after[4], after[4]-task.kin.q_hi)
-            self.totals += torch.stack((fall.sum(), (end & ~fall).sum(), manual.sum(), reward.sum(),
+            self.totals += torch.stack((fall.sum(), end.sum(), timeout.sum(), reward.sum(),
                                        task.target_clip_mask(raw).float().mean(), torque.float().mean(),
                                        (dq > 1e-5).any(-1).float().mean(), ticket.online.sum(),
                                        terms['foot_rmse'].square().sum(), terms['root_position_error'].square().sum()))
@@ -618,7 +634,7 @@ def parity(collector):
     torch.testing.assert_close(candidate[0], recorded['r'], atol=3e-6, rtol=3e-5)
     component = max(float((candidate[1][k]-ref_terms[1][k]).abs().max())
                     for k in candidate[1] if k.endswith('_contribution'))
-    end = snapshots.provider.bank.final_tick(ticket.clip)
+    end = reference_end_tick(snapshots.provider, ticket.clip)
     grad = []
     for task in (fast, raw):
         with torch.random.fork_rng(devices=[f.device]):
@@ -658,12 +674,14 @@ def test_snapshot_reuse(collector):
     return dict(nodes=FUTURE+1, fields=len(later), after_reset_exact=True)
 
 
-def checkpoint_roundtrip(collector):
+def checkpoint_roundtrip(collector, directory=None):
     learner = collector.learner
-    with TemporaryDirectory() as scratch:
+    with TemporaryDirectory(dir=directory) as scratch:
         path = Path(scratch)/'validation.pt'
+        at = perf_counter()
         save_checkpoint(path, training_state(learner) | dict(optimizer={n: x.state_dict()
                                                                       for n, x in learner.optimizers.items()}))
+        write_seconds = perf_counter()-at
         state = torch.load(path, map_location='cpu', weights_only=False, mmap=True)
         restored = OnlineLearner(learner.task, state, collector.pars,
                                  dict(wm_lr=collector.pars.lr, critic_lr=collector.pars.critic_lr,
@@ -672,7 +690,7 @@ def checkpoint_roundtrip(collector):
         for key, model in training_state(restored).items():
             for name, value in model.items():
                 torch.testing.assert_close(value.cpu(), state[key][name], atol=0, rtol=0)
-        return True
+        return write_seconds
 
 
 def smoke(group, cfg, root, cpu, out, *, correct=False, setup=None, describe=effective_config):
@@ -706,14 +724,16 @@ def smoke(group, cfg, root, cpu, out, *, correct=False, setup=None, describe=eff
         if details['valid_transitions'] != details['online_transitions'] or (
                 setup is None and any(n == 0 for n in details['reset_counts'])):
             raise RuntimeError('冒烟未覆盖合法的 100% 在线 F1/F2/F3')
+        write_s = checkpoint_roundtrip(collector, out)
         return dict(group=group, envs=cfg['num_envs'], init_s=init, physics_warmup_s=warm,
                     config=describe(group, cfg, ck, collector.pars) if correct else None,
-                    weights_frozen=True, snapshot=archive, updates=record, optimizer_restore=checkpoint_roundtrip(collector),
+                    weights_frozen=True, snapshot=archive, updates=record, optimizer_restore=True,
+                    checkpoint_write_s=write_s,
                     world_prediction=prediction_metrics(collector) if correct else None,
                     parity=audit_data, cast_warnings=audit, **details, **snapshot_stats(collector), **telemetry())
 
 
-def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecycle=False, setup=None):
+def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecycle=False, setup=None, verify=None):
     from .m60_evaluation import cast_audit
 
     timing = PhaseTiming(DEVICE)
@@ -773,6 +793,8 @@ def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecyc
                 raise RuntimeError('长测必须覆盖回放容量并完成两次回绕')
             if len({m['snapshot_bytes'] for m in memory}) != 1 or not result['reclaimed_nodes']:
                 raise RuntimeError('长测快照预留或引用回收不符合固定容量契约')
+        if verify is not None:
+            result['time_limit_audit'] = verify(collector)
         return result
 
 
@@ -889,7 +911,7 @@ TRAIN_COLUMNS = (
 
 
 def train(args, *, cfg=None, directory=None, setup=None, release=check_release, describe=effective_config,
-          schema='m6.0', evaluation='m60_evaluation', metadata=None, extra_columns=()):
+          schema='m6.0', evaluation='m60_evaluation', metadata=None, extra_columns=(), fixed_diagnostic=None):
     if cfg is None:
         cfg = config_for(args.group, envs=args.num_envs, adaptation=args.adaptation, joint=args.joint)
     release(args.out)
@@ -956,6 +978,16 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
         frozen = {key: value._version for key, value in learner.pi.state_dict().items()}
         at = perf_counter()-progress['time_s']
 
+        def record_time(operation, clock):
+            if fixed_diagnostic is None:
+                return
+            elapsed = perf_counter()-clock
+            with (directory/'timing.csv').open('a', newline='') as stream:
+                writer = csv.writer(stream)
+                if stream.tell() == 0:
+                    writer.writerow(('adaptation_iteration', 'joint_iteration', 'operation', 'seconds'))
+                writer.writerow((progress['adapt'], progress['joint'], operation, elapsed))
+
         def persist(name=None):
             progress['time_s'] = perf_counter()-at
             if setup is not None:
@@ -964,17 +996,34 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                 progress['sampling_state'] = collector.sampling_state()
                 progress['control_diagnostics'] = {k: readings[k] for k in ('offline_bank', 'reference_reuse')
                                                    if k in readings}
-            save_checkpoint(last, training_payload(collector, source, effective, progress, schema))
+            payload = training_payload(collector, source, effective, progress, schema)
+            write_start = perf_counter()
+            save_checkpoint(last, payload)
             if name:
                 link_checkpoint(last, ckpt_dir/name)
+            record_time('checkpoint', write_start)
+
+        def diagnose():
+            clock = perf_counter()
+            if fixed_diagnostic is None:
+                return prediction_metrics(collector)
+            value = fixed_diagnostic(args.out, learner.wm, collector.task)
+            record_time('fixed_wm_diagnostic', clock)
+            return value
 
         def assess(iteration, *, end=False):
             command = [sys.executable, '-u', '-m', f'supermimic.integration.{evaluation}', 'periodic',
                        '--group', args.group, '--iteration', str(iteration), '--out', str(args.out),
                        '--reference-root', str(args.reference_root)]
+            clock = perf_counter()
             subprocess.run(command+(['--last'] if end else []), check=True)
+            record_time('periodic_evaluation', clock)
             data = json.loads((directory/'evaluation.json').read_text())
             return data['cycles'].get(str(iteration), {})
+
+        def short_boundary(iteration):
+            return (iteration % cfg['short_evaluation_every'] == 0 or iteration == joint_budget or
+                    (fixed_diagnostic is not None and iteration == 100))
 
         if not args.resume:
             persist('initial.pt')
@@ -985,9 +1034,9 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
             collector.step(actor=False, audit=k in (0, collector.pars.warmup_steps-1))
             progress['transitions'] += collector.sim.N
         if not args.resume or 'initial_prediction' not in progress:
-            progress['initial_prediction'] = prediction_metrics(collector)
+            progress['initial_prediction'] = diagnose()
         adapt_budget, joint_budget = cfg['adaptation_iterations'], cfg['joint_iterations']
-        if progress['joint'] and (progress['joint'] % cfg['short_evaluation_every'] == 0 or progress['joint'] == joint_budget):
+        if progress['joint'] and short_boundary(progress['joint']):
             index = progress['joint']
             milestone = ckpt_dir/f'iter_{index:04d}.pt'
             if milestone.exists():
@@ -1072,7 +1121,7 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                     collect_time, total_time, collected, logged_updates = 0., 0., 0, 0
                     started = perf_counter()
                 if adaptation_end or milestone:
-                    prediction = prediction_metrics(collector)
+                    prediction = diagnose()
                     progress['prediction'] = prediction
                     if adaptation_end:
                         initial = progress['initial_prediction']['step16']['normalized']
@@ -1083,7 +1132,7 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                     if adaptation_end and not progress['adaptation_accepted']:
                         print('适应后 16 步 WM 误差超过预检阈值，已保存诊断', flush=True)
                         return PROGRESS_EXIT
-                    if actor and (index % cfg['short_evaluation_every'] == 0 or index == joint_budget):
+                    if actor and short_boundary(index):
                         decision = assess(index, end=index == joint_budget)
                         if decision.get('stop'):
                             finished = True

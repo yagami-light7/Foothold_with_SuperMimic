@@ -124,7 +124,7 @@ def cast_audit(records):
 
 
 @torch.no_grad()
-def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None):
+def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None, observe=None):
     device = motion.q.device
     ids = torch.arange(len(cases), device=device)
     frames = motion.clip_start[ids.new_tensor([c.initial_clip for c in cases])]
@@ -193,6 +193,8 @@ def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None):
         clipped = task.target_clip_mask(action)
         with read_only_pose(sim.robot):
             after, good = checked_physics(sim, state, target, isolate_recoverable=True)
+        if observe is not None:
+            observe(tick, ticket, sim, task, state, after, action, target)
         fallen = original.termination(after, f+1)
         failure = torch.where(running & fallen, 1, failure)
         if good is not None:
@@ -379,7 +381,7 @@ def summarize(data, case, group, env, kin):
 
 
 def evaluate_batch(paths, cases, root, cpu, *, configuration=config_for, example_name=None, verbose=True,
-                   prediction=False):
+                   prediction=False, transition_observers=None, trace_observer=None):
     from isaaclab.app import launch_simulation
     from ..kinematics import RobotKinematics
     from roban_motion.m312_rollout import _warmup
@@ -401,7 +403,8 @@ def evaluate_batch(paths, cases, root, cpu, *, configuration=config_for, example
         with launch_simulation(physics, Namespace(device='cuda:0', visualizer=None, headless=True)):
             sim = M4TrackingSim(physics, len(cases), motion, task, eval_mode=True, goals=task.goals)
             _warmup(sim, 'cuda:0')
-            initial, traces = rollout(sim, motion, task, pi, pars, cpu, cases, wm=wm)
+            observer = transition_observers.get(ident) if transition_observers is not None else None
+            initial, traces = rollout(sim, motion, task, pi, pars, cpu, cases, wm=wm, observe=observer)
         if anchor is None:
             anchor = initial, {key: traces[key] for key in REFERENCE_KEYS}
         else:
@@ -412,6 +415,8 @@ def evaluate_batch(paths, cases, root, cpu, *, configuration=config_for, example
         for i, case in enumerate(cases):
             data = {key: value[:, i] for key, value in traces.items()}
             row, steps, context = summarize(data, case, ident, i, kin)
+            if trace_observer is not None:
+                row.update(trace_observer(ident, case, row, steps, data) or {})
             if wm is not None:
                 n = int(data['wm16_windows'][0])
                 value = float(data['wm16_normalized'][0])

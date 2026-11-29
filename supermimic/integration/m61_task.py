@@ -130,7 +130,7 @@ class GaitAudit:
         self.moments = ends.new_zeros(4, dtype=torch.float64)
         self.performance = ends.new_zeros((N_BINS**2, 5), dtype=torch.float64)
 
-    def add(self, stage, ids, weights=None):
+    def add(self, stage, ids, weights=None, *, index=None, actor=True):
         ids = ids.flatten()
         weights = torch.ones_like(ids) if weights is None else weights.flatten().long()
         a, b = self.histograms[stage]
@@ -191,15 +191,21 @@ class ContinuousCollector(Collector):
         learner.sample_audit = self.gait_audit.add
         super().__init__(sim, runtime, original, learner, pars, timing, fault, solver_torque=solver_torque)
 
+    def choose_episode(self, category, static_ids, requested_bin, short_end):
+        clips = static_ids if self.ref.generator is None else episode_ids(category, requested_bin, short_end)
+        return clips, short_end
+
+    def record_reset(self, clips, end, perturbed):
+        pass
+
     @torch.no_grad()
     def reset(self, ids):
         picked, category, static_ids = commands(len(ids), self.sim.clip_generator,
                                                 fixed=self.cfg['continuous_probability'] == 0., catalogue=self.catalogue)
         initial = torch.where(category < 3, category, 0)
         flags = self.sim.motion.clip_start[initial]
-        end = schedule(picked[:, 1])[-1]
-        clips = (static_ids if self.ref.generator is None else
-                 episode_ids(category, bins(*picked[:, :2].T), end))
+        short_end = schedule(picked[:, 1])[-1]
+        clips, end = self.choose_episode(category, static_ids, bins(*picked[:, :2].T), short_end)
         torch._assert_async((end == self.ref.lengths[clips]).all(), '连续指令的终止 Tick 与票据不一致')
         self.sim.reset(ids, flags)
         nominal = self.sim.motion.ref_state(flags)
@@ -209,7 +215,8 @@ class ContinuousCollector(Collector):
         with self.timing.phase(f'reset_batch_{suffix}'):
             self.ref.reset(ids, clips, nominal, commands=picked)
         self.sim.f[ids] = 0
-        self.gait_audit.reset(clips, picked, end, perturbed)
+        self.gait_audit.reset(clips, picked, short_end, perturbed)
+        self.record_reset(clips, end, perturbed)
         if self.usage is not None:
             self.usage.scatter_add_(0, static_ids, torch.ones_like(static_ids))
 
@@ -220,7 +227,7 @@ class ContinuousCollector(Collector):
     def bin_count(self):
         return N_BINS**2
 
-    def record_transition(self, ticket, f, end, fall, terms):
+    def record_transition(self, ticket, f, end, fall, terms, *, timeout=None):
         self.gait_audit.transition(ticket.clip, end, fall, terms)
 
     def sampling_state(self):

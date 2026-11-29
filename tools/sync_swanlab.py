@@ -72,6 +72,8 @@ M60_METRICS = {k: METRICS[k] for k in ('sim_steps', 'wm_loss', 'pi_loss', 'v_los
     'foot_rmse_m': 'Tracking/FootRMSE_m',
     'gpu_used_mib': 'Performance/GPUUsedMiB',
 }
+LONG_EPISODE_COUNTS = ('long/resets', 'long/transition', 'long/actor', 'long/critic', 'long/wm_window',
+                       'long/wm', 'reference_timeouts', 'falls', 'reference_ends')
 
 
 def read_latest_run(csv_path):
@@ -278,6 +280,9 @@ def sync_run(args, swanlab):
                     if not core_only and extra_path.exists() and code is None and step == max_step: continue
                     selected_metrics = M60_METRICS if m60 else CORE_METRICS if core_only else METRICS
                     values = {name: float(row[key]) for key, name in selected_metrics.items()}
+                    if m60 and row.get('long/resets'):
+                        # 保留长短采样及终止计数，便于把采集变化与学习指标对应。
+                        values.update({f'Episode/{k}': float(row[k]) for k in LONG_EPISODE_COUNTS if row.get(k)})
                     if not core_only:
                         values.update({name: float(row[key]) for key, name in OPTIONAL_METRICS.items()
                                        if row.get(key) not in (None, '')})

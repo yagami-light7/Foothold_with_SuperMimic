@@ -3,15 +3,21 @@ set -euo pipefail
 
 cd "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 repo="$PWD"
-launcher=tools/run_m61_training.sh
-out=outputs/m6_1
-session=roban-m61-training
-evaluation=roban-m61-preflight
+profile=${ROBAN_TRAIN_PROFILE:-61}
+case "$profile" in
+    61) milestone=M6.1; out=outputs/m6_1; online=online_continuous ;;
+    621) milestone=M6.2.1; out=outputs/m6_2_1; online=online_mixed ;;
+    *) exit 2 ;;
+esac
+launcher=tools/run_m${profile}_training.sh
+module=supermimic.integration.m${profile}_training
+session=roban-m${profile}-training
+evaluation=roban-m${profile}-preflight
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 run_dir() {
     case "$1" in
-        online) printf '%s/online_continuous' "$out" ;;
+        online) printf '%s/%s' "$out" "$online" ;;
         offline_fixed|offline_continuous|online_paired) printf '%s/%s_control' "$out" "$1" ;;
         *) fail '未知的 M6.1 训练组' ;;
     esac
@@ -29,7 +35,7 @@ if [[ "${M61_IN_CONTAINER:-0}" == 1 ]]; then
             marker="$directory/train.exitcode"
             printf 'running\n' > "$marker"
             rc=0
-            python -u -m supermimic.integration.m61_training train "$@" --group "$group" --reference-root /reference_data || rc=$?
+            python -u -m "$module" train "$@" --group "$group" --reference-root /reference_data || rc=$?
             printf '%s\n' "$rc" > "$marker"
             exit "$rc" ;;
         _supervise)
@@ -44,26 +50,31 @@ if [[ "${M61_IN_CONTAINER:-0}" == 1 ]]; then
             [[ -f "$marker" ]] || exit 1
             exit "$(<"$marker")" ;;
         test)
+            if [[ "$profile" == 621 ]]; then
+                python -u tools/test_m621.py
+            fi
             python -u tools/test_m61.py
             exec python -u tools/test_m60.py ;;
         *)
             mode=$1
             shift
-            exec python -u -m supermimic.integration.m61_training "$mode" --reference-root /reference_data "$@" ;;
+            exec python -u -m "$module" "$mode" --reference-root /reference_data "$@" ;;
     esac
 fi
 
 mode=${1:-}
-[[ -n "$mode" ]] || fail '请选择 --dry-run、generator-check、baseline、benchmark、smoke、lifecycle、control-check、ready、train、status、attach、stop、resume、evaluate、render 或 plot'
+[[ -n "$mode" ]] || fail '请选择 --dry-run、preflight、benchmark、train、status、attach、stop、resume、evaluate 或 render'
 shift
 printf -v invocation '%q ' bash "$launcher" "$mode" "$@"
 group=online
 case "$mode" in
     status)
         running="$(docker ps --filter "name=^/$session$" --format '{{.Names}} {{.Status}}')"
-        printf 'M6.1 tmux %s\n' "${running:-inactive}"
+        printf '%s tmux %s\n' "$milestone" "${running:-inactive}"
         docker ps --filter "name=^/$evaluation$" --format '{{.Names}} {{.Status}}'
-        for group in online offline_fixed offline_continuous online_paired; do
+        groups=(online)
+        [[ "$profile" == 621 ]] || groups+=(offline_fixed offline_continuous online_paired)
+        for group in "${groups[@]}"; do
             directory="$(run_dir "$group")"
             if [[ -f "$directory/train.exitcode" ]]; then
                 printf '%s %s\n' "$group" "$(<"$directory/train.exitcode")"
@@ -73,7 +84,10 @@ case "$mode" in
         exit ;;
     attach) exec docker exec -it "$session" tmux -L "$session" attach-session -t "$session" ;;
     stop) exec docker exec "$session" tmux -L "$session" send-keys -t "$session" C-c ;;
-    swanlab)
+    swanlab|swanlab-check)
+        if [[ "$mode" == swanlab-check ]]; then
+            exec "${SWANLAB_PYTHON:-.venv-swanlab/bin/python}" tools/sync_swanlab.py --check "$@"
+        fi
         case "${1:-}" in online|offline_fixed|offline_continuous|online_paired) group=$1; shift ;; esac
         exec "${SWANLAB_PYTHON:-.venv-swanlab/bin/python}" tools/sync_swanlab.py --roban_m60 \
             --run_dir "$(run_dir "$group")" --follow --completion_marker "$@" ;;
@@ -84,12 +98,13 @@ case "$mode" in
     control-fixed) mode=train; group=offline_fixed ;;
     control-offline-continuous) mode=train; group=offline_continuous ;;
     control-online-paired) mode=train; group=online_paired ;;
-    train|--dry-run|generator-check|baseline|benchmark|smoke|lifecycle|control-check|ready|evaluate|render|plot|test) ;;
+    train|--dry-run|preflight|generator-check|diagnostics|baseline|benchmark|smoke|lifecycle|control-check|ready|evaluate|render|plot|test) ;;
     *) fail "未知命令 $mode" ;;
 esac
+[[ "$profile" != 621 || "$group" == online ]] || fail 'M6.2.1 仅运行在线混合组'
 
 image=${DOCKER_IMAGE:-supermimic:latest}
-docker image inspect --format '{{.Id}}' "$image" >/dev/null ||
+docker image inspect "$image" >/dev/null ||
     fail "当前 Docker 环境无法读取本地镜像 $image"
 generator="$(realpath -e -- "${M61_GENERATOR_ROOT:-../Humanoid_Online_Motion_Generator}")"
 reference="$(realpath -e -- "${M50_REFERENCE_ROOT:-$generator/outputs}")"
@@ -102,7 +117,7 @@ runtime=(--pull never --rm --init --network none --shm-size=2g --user "$(id -u):
     --mount "type=bind,source=$reference,target=/reference_data,readonly"
     --mount "type=bind,source=$generator,target=/workspace/Humanoid_Online_Motion_Generator,readonly"
     --mount "type=bind,source=$model,target=/workspace/PMT/library/model/roban_s22_0901,readonly"
-    --workdir /workspace/supermimic --env M61_IN_CONTAINER=1 --env SUPERMIMIC_ROBOT=roban
+    --workdir /workspace/supermimic --env M61_IN_CONTAINER=1 --env "ROBAN_TRAIN_PROFILE=$profile" --env SUPERMIMIC_ROBOT=roban
     --env PYTHONDONTWRITEBYTECODE=1 --env OPENBLAS_NUM_THREADS=1 --env OMP_NUM_THREADS=1
     --env PYTHONPATH=/workspace/Humanoid_Online_Motion_Generator:/workspace/supermimic
     --env WARP_CACHE_PATH=/workspace/supermimic/.cache/roban_warp --env MPLCONFIGDIR=/tmp/roban_mpl
@@ -146,11 +161,19 @@ if [[ "$mode" == train ]]; then
     nohup setsid docker start --attach "$cid" </dev/null >/dev/null 2>&1 &
     for attempt in {1..100}; do
         if docker exec "$cid" tmux -L "$session" has-session -t "$session" 2>/dev/null; then
-            printf 'M6.1 tmux 已启动 %s\n' "$session"
+            printf '%s tmux 已启动 %s\n' "$milestone" "$session"
+            if [[ "$profile" == 621 ]]; then
+                # 独立的宿主进程上传指标，训练容器继续使用本地 CSV。
+                if [[ ! -s "$directory/swanlab_sync.pid" ]] ||
+                    ! kill -0 "$(<"$directory/swanlab_sync.pid")" 2>/dev/null; then
+                    nohup setsid bash "$launcher" swanlab --container "$session" --session "$session" \
+                        --experiment_name M6.2.1-online-mixed </dev/null >/dev/null 2>&1 &
+                fi
+            fi
             exit
         fi
         sleep .25
     done
-    fail 'M6.1 会话未能确认启动'
+    fail "$milestone 会话未能确认启动"
 fi
 exec docker run "${runtime[@]}" --name "$evaluation" "$image" bash "$launcher" "$mode" "$@"
