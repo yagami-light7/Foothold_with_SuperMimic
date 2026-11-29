@@ -23,8 +23,9 @@ from roban_motion.m313_closed import _angle, _stance_metrics
 from roban_motion.m313_reference import REWARD_FIELDS
 from roban_motion.m313_training import checked_physics
 
+from ..mdp import flatten_state, normalize_xi, unflatten_state
 from ..motion import CONTROL_DT as DT
-from ..networks import Policy
+from ..networks import Policy, WorldModel
 from .m4_evaluation import (CONTACT_FORCE_N, MIN_STANCE_S, MIN_SWING_LIFT_M, MIN_SWING_S,
                             TOUCHDOWN_WINDOW_S, TOUCHDOWN_XY_ERROR_M, _swing_and_touchdown, read_only_pose)
 from .m4_task import M4TrackingSim, make_m4_sim
@@ -123,7 +124,7 @@ def cast_audit(records):
 
 
 @torch.no_grad()
-def rollout(sim, motion, original, pi, pars, cpu, cases):
+def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None):
     device = motion.q.device
     ids = torch.arange(len(cases), device=device)
     frames = motion.clip_start[ids.new_tensor([c.initial_clip for c in cases])]
@@ -147,6 +148,7 @@ def rollout(sim, motion, original, pi, pars, cpu, cases):
     hist, trace = None, {}
     force = motion.q.new_zeros((len(cases), 2, 3))
     clipped = torch.zeros_like(sim.a_prev, dtype=torch.bool)
+    states, actions, parameters = [], [], []
     for tick in range(max_steps+1):
         f, state = g.ring.head.clone(), sim.state()
         if len(dynamic) and tick in (200, 450, 700, 1000):
@@ -175,6 +177,8 @@ def rollout(sim, motion, original, pi, pars, cpu, cases):
                       foot_xy_speed=velocity[..., :2].norm(dim=-1))
         for name, value in sample.items():
             trace.setdefault(name, []).append(value.clone())
+        if wm is not None:
+            states.append(flatten_state(state))
         if tick == max_steps:
             break
         running = (failure == 0) & (tick < limits)
@@ -183,6 +187,9 @@ def rollout(sim, motion, original, pi, pars, cpu, cases):
         action = pi(hist, task.goals.goal(state, f, f, ticket))
         action = torch.where(running[:, None], action, 0.)
         target = sim.pd_target(action)
+        if wm is not None:
+            actions.append(task.effective_action(target))
+            parameters.append(normalize_xi(sim.xi).clone())
         clipped = task.target_clip_mask(action)
         with read_only_pose(sim.robot):
             after, good = checked_physics(sim, state, target, isolate_recoverable=True)
@@ -199,7 +206,32 @@ def rollout(sim, motion, original, pi, pars, cpu, cases):
         sim.ep_step, sim.f, sim.a_prev = next_tick, next_tick.clone(), action.clone()
         online.advance(tick < limits)
     values = {name: torch.stack(rows).cpu().numpy() for name, rows in trace.items()}
+    if wm is not None:
+        errors, counts = rollout_prediction(wm, torch.stack(states), torch.stack(actions), torch.stack(parameters),
+                                            torch.stack(trace['failure']), limits)
+        values.update(wm16_normalized=errors[None].cpu().numpy(), wm16_windows=counts[None].cpu().numpy())
     return initial, values
+
+
+def rollout_prediction(wm, states, actions, parameters, failures, limits):
+    from .m60_training import state_error_floor
+
+    width = 16
+    starts = torch.arange(0, max(len(actions)-width+1, 0), width, device=states.device)
+    ends = starts[:, None]+width
+    window, env = ((ends <= limits) & (failures[ends[:, 0]] == 0)).nonzero(as_tuple=True)
+    starts = starts[window]
+    total, count = states.new_zeros(len(limits)), limits.new_zeros(len(limits))
+    if len(starts):
+        state = unflatten_state(states[starts, env])
+        for step in range(width):
+            t = starts+step
+            state = wm.step(state, actions[t, env], parameters[t, env])
+        scale = torch.maximum(wm.out_norm.std(), state_error_floor(states.device))
+        energy = (wm.state_error(state, unflatten_state(states[starts+width, env]))/scale).square().mean(-1)
+        total.index_add_(0, env, energy)
+        count.index_add_(0, env, torch.ones_like(env))
+    return (total/count).sqrt(), count
 
 
 def runs(mask):
@@ -346,7 +378,8 @@ def summarize(data, case, group, env, kin):
     ) | stance | posture | motion, events, windows
 
 
-def evaluate_batch(paths, cases, root, cpu):
+def evaluate_batch(paths, cases, root, cpu, *, configuration=config_for, example_name=None, verbose=True,
+                   prediction=False):
     from isaaclab.app import launch_simulation
     from ..kinematics import RobotKinematics
     from roban_motion.m312_rollout import _warmup
@@ -354,18 +387,21 @@ def evaluate_batch(paths, cases, root, cpu):
     anchor, rows, events, windows, examples = None, [], [], [], {}
     kin = RobotKinematics('cpu')
     for ident, (group, path) in paths.items():
-        cfg = config_for(group)
+        cfg = configuration(group)
         seed_ck, pars, motion, task = load_source(group, cfg, 'cuda:0', root)
         ck = seed_ck if path is None else torch.load(path, map_location='cpu', weights_only=False, mmap=True)
         if path is not None and (ck['task_contract'] != seed_ck['task_contract'] or ck['group'] != group):
             raise ValueError('冻结评估的检查点不属于本组')
         pi = Policy(task.obs_dim, task.goals.spec.dim, hist=pars.hist, obs_adapter=pars.obs_adapter).cuda().eval()
         pi.load_state_dict(ck['pi'])
+        wm = WorldModel(terrain_provider=task.terrain).cuda().eval() if prediction and all(c.finite for c in cases) else None
+        if wm is not None:
+            wm.load_state_dict(ck['wm'])
         physics = make_m4_sim('cuda:0', pars)
         with launch_simulation(physics, Namespace(device='cuda:0', visualizer=None, headless=True)):
             sim = M4TrackingSim(physics, len(cases), motion, task, eval_mode=True, goals=task.goals)
             _warmup(sim, 'cuda:0')
-            initial, traces = rollout(sim, motion, task, pi, pars, cpu, cases)
+            initial, traces = rollout(sim, motion, task, pi, pars, cpu, cases, wm=wm)
         if anchor is None:
             anchor = initial, {key: traces[key] for key in REFERENCE_KEYS}
         else:
@@ -376,15 +412,23 @@ def evaluate_batch(paths, cases, root, cpu):
         for i, case in enumerate(cases):
             data = {key: value[:, i] for key, value in traces.items()}
             row, steps, context = summarize(data, case, ident, i, kin)
+            if wm is not None:
+                n = int(data['wm16_windows'][0])
+                value = float(data['wm16_normalized'][0])
+                row.update(wm16_windows=n, wm16_normalized=value if np.isfinite(value) else None)
             rows.append(row)
             events.extend(steps)
             windows.extend(context)
-            if case.name == 'F2' and not case.perturb and case.seed in (SELECTION_SEEDS[0], HOLDOUT_SEEDS[0]):
+            key = example_name(ident, case) if example_name is not None else (
+                ident if case.name == 'F2' and not case.perturb and case.seed in (SELECTION_SEEDS[0], HOLDOUT_SEEDS[0])
+                else None)
+            if key is not None:
                 actual = {k: data[k][:row['steps']+1] for k in ('p', 'R', 'q', 'foot')}
                 target = {k: data[k][:case.steps+1] for k in ('ref_p', 'ref_R', 'ref_q', 'ref_foot')}
-                examples[ident] = actual | target
-            print(f'{ident} {case.name}/{case.seed} {row["matched"]}/{row["planned"]}，{row["termination"]}', flush=True)
-        del sim, pi, ck
+                examples[key] = actual | target
+            if verbose:
+                print(f'{ident} {case.name}/{case.seed} {row["matched"]}/{row["planned"]}，{row["termination"]}', flush=True)
+        del sim, pi, wm, ck
         torch.cuda.empty_cache()
     return rows, events, windows, examples
 

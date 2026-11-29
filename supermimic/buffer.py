@@ -105,7 +105,7 @@ class ReplayBuffer:
                 env[invalid] = refill[:, 1]
         return age, env
 
-    def sample_windows(self, B: int, k: int, *, include_frames=False, include_reward=False):
+    def sample_windows(self, B: int, k: int, *, include_frames=False, include_reward=False, return_indices=False):
         """k-step windows; returns dict of (B, k, ...) tensors and a validity mask (B, k)."""
         t0, env = self._sample_indices(B, 0, self.size - k + 1)
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
@@ -131,6 +131,8 @@ class ReplayBuffer:
             continuous &= (episode[:, 1:] == episode[:, :-1]) & (packed[:, 1:] == packed[:, :-1] + 1)
         mask = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), continuous.float()), -1), -1)
         out["mask"] = mask
+        if return_indices:
+            return out, (rows, e)
         return out
 
     def sample_starts(self, B: int, hist: int, *, return_indices=False):

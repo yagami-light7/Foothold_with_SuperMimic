@@ -1,0 +1,21 @@
+{
+  "source": "outputs/m6_0/a_c1000_online/checkpoints/iter_1750.pt",
+  "source_iteration": 1750,
+  "elbow_position": 0.0,
+  "num_envs": 256,
+  "seed": 0,
+  "online_probability": 1.0,
+  "continuous_probability": 0.8,
+  "adaptation_iterations": 200,
+  "first_joint_budget": 1000,
+  "joint_iterations": 2000,
+  "actor_lr": 0.00005,
+  "wm_lr": 0.0002,
+  "critic_lr": 0.0002,
+  "checkpoint_every": 250,
+  "short_evaluation_every": 250,
+  "long_evaluation_every": 500,
+  "catalogue_seed": 61031,
+  "catalogue_size": 1024,
+  "graph_cache_slots": 16
+}

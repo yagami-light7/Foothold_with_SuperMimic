@@ -72,15 +72,20 @@ class StaticSnapshots(OfflineHistory):
         return self.p
 
 
+def state_error_floor(device):
+    return torch.tensor([.003]*3+[.005]*3+[.02]*3+[.05]*3+
+                        [.003]*len(JOINT_NAMES)+[.05]*len(JOINT_NAMES), device=device)
+
+
 class OnlineLearner(Learner):
     def __init__(self, task, ck, pars, config):
         pars.lr, pars.critic_lr, pars.actor_lr = config['wm_lr'], config['critic_lr'], config['actor_lr']
         super().__init__(task, ck, pars, task.default_q.device)
         self.optimizers['pi'] = torch.optim.Adam(self.pi.parameters(), lr=pars.actor_lr, betas=(.9, .95))
         device = task.default_q.device
-        self.error_floor = torch.tensor([.003]*3+[.005]*3+[.02]*3+[.05]*3+
-                                        [.003]*len(JOINT_NAMES)+[.05]*len(JOINT_NAMES), device=device)
+        self.error_floor = state_error_floor(device)
         self.value_upper = return_upper_bound(task.max_step_reward, pars.gamma)
+        self.sample_audit = None
 
     def learning_rate(self, update):
         progress = min(1., update/self.config.lr_decay_iters)
@@ -188,7 +193,12 @@ class OnlineLearner(Learner):
         p = self.config
         for _ in range(p.wm_batches):
             with timing.phase('wm_update'):
-                window = replay.sample_windows(p.wm_batch, p.wm_window)
+                sampled = replay.sample_windows(p.wm_batch, p.wm_window, return_indices=self.sample_audit is not None)
+                if self.sample_audit is None:
+                    window = sampled
+                else:
+                    window, index = sampled
+                    self.sample_audit('wm', snapshots.keys[index][..., 2], window['mask'])
                 w = self.world_loss(window)
                 self.optimizers['wm'].zero_grad(set_to_none=True)
                 torch._assert_async(w.isfinite(), 'WM Loss 非有限')
@@ -197,6 +207,8 @@ class OnlineLearner(Learner):
                 self.optimizers['wm'].step()
         with timing.phase('snapshot_read'):
             start, history, ticket = self.sample(replay, snapshots)
+            if self.sample_audit is not None:
+                self.sample_audit('actor', ticket.clip)
         self.wm.requires_grad_(False)
         self.critic.requires_grad_(False)
         metrics = {}
@@ -248,12 +260,13 @@ class OnlineLearner(Learner):
 
 
 @torch.no_grad()
-def make_bank(source, motion, cpu, commands, lengths):
-    """仅供性能对照，静态库与 R2 的派生节点逐帧同源并驻留内存。"""
+def make_bank(source, motion, cpu, commands, lengths, *, initial=None):
+    """静态库与 R2 的派生节点逐帧同源并驻留内存。"""
     runtime = OnlineReference(source, motion, cpu, len(lengths), motion.q.device, commands, lengths,
                               [True]*len(lengths))
     ids, g = runtime.provider.envs, runtime.generator
-    runtime.reset(ids, ids, motion.ref_state(motion.clip_start))
+    frames = motion.clip_start if initial is None else motion.clip_start[initial]
+    runtime.reset(ids, ids, motion.ref_state(frames))
     samples = []
     limits = runtime.lengths
     for k in range(max(lengths)+1):
@@ -288,6 +301,9 @@ class Collector:
             from .m4_dynamics import SolverReadback
             self.torque_probe = SolverReadback(sim)
         self.reset(runtime.provider.envs)
+
+    def record_transition(self, ticket, f, end, fall, terms):
+        self.counts.scatter_add_(0, ticket.clip, torch.ones_like(f))
 
     @torch.no_grad()
     def reset(self, ids):
@@ -354,7 +370,7 @@ class Collector:
             wm = self.learner.wm
             wm.in_norm.update(wm.inputs(before, fields['a_exec'], normalize_xi(xi)))
             wm.out_norm.update(wm.targets(before, af))
-            self.counts.scatter_add_(0, ticket.clip, torch.ones_like(f))
+            self.record_transition(ticket, f, end, fall, terms)
             if self.torque_probe is None:
                 torque = (task.kp*(pd-after[4])-task.kd*after[5]).abs() >= task.effort
             else:
@@ -403,7 +419,7 @@ class Collector:
 
 
 @contextmanager
-def scene(group, cfg, root, cpu, *, bank=None, fault=None, timing=None, solver_torque=False):
+def scene(group, cfg, root, cpu, *, bank=None, fault=None, timing=None, solver_torque=False, setup=None):
     from isaaclab.app import launch_simulation
     from roban_motion.m312_rollout import _warmup
 
@@ -418,10 +434,13 @@ def scene(group, cfg, root, cpu, *, bank=None, fault=None, timing=None, solver_t
         sim = TrainingScene(physics, cfg['num_envs'], motion, original, gamma=pars.gamma, seed=cfg['seed'],
                             goals=original.goals)
         warm = _warmup(sim, DEVICE)
-        runtime = OnlineReference(original, motion, cpu, sim.N, DEVICE, commands, lengths,
-                                  [True]*len(lengths), bank=bank)
-        learner = OnlineLearner(runtime.task, ck, pars, cfg)
-        collector = Collector(sim, runtime, original, learner, pars, timing, fault, solver_torque=solver_torque)
+        if setup is None:
+            runtime = OnlineReference(original, motion, cpu, sim.N, DEVICE, commands, lengths,
+                                      [True]*len(lengths), bank=bank)
+            learner = OnlineLearner(runtime.task, ck, pars, cfg)
+            collector = Collector(sim, runtime, original, learner, pars, timing, fault, solver_torque=solver_torque)
+        else:
+            collector = setup(sim, motion, original, ck, pars, cfg, cpu, timing, fault, solver_torque)
         torch.cuda.synchronize()
         yield collector, ck, perf_counter()-start, warm
 
@@ -514,6 +533,7 @@ def prediction_metrics(collector):
         ticket = snapshots.load(rows[:, 0], env)
         state = unflatten_state(window['s'][:, 0])
         values = {}
+        parameter_bins = collector.requested_bins(ticket.clip) if hasattr(collector, 'requested_bins') else None
         arm = ArmKeypoints(task.kin)
         def kinematics(x):
             bp, br, _, omega = task.kin.forward(*x)
@@ -549,6 +569,15 @@ def prediction_metrics(collector):
                                        foot_angular_rad_s=rms((angular-rw).norm(dim=-1)),
                                        hand_m=rms((hand-rh).norm(dim=-1)), elbow_m=rms((elbow-re).norm(dim=-1)),
                                        reward_gap=rms(predicted-window['r'][:, i]))
+            if parameter_bins is not None:
+                energy = error.square().mean(-1)
+                count = torch.zeros(collector.bin_count, device=device)
+                sums = torch.zeros_like(count)
+                count.index_add_(0, parameter_bins, torch.ones_like(energy))
+                sums.index_add_(0, parameter_bins, energy)
+                values[f'step{ix}']['parameter_bins'] = [
+                    dict(count=int(n), normalized=math.sqrt(e/n) if n else None)
+                    for n, e in zip(count.tolist(), sums.tolist(), strict=True)]
         return values
 
 
@@ -646,11 +675,12 @@ def checkpoint_roundtrip(collector):
         return True
 
 
-def smoke(group, cfg, root, cpu, out, *, correct=False):
+def smoke(group, cfg, root, cpu, out, *, correct=False, setup=None, describe=effective_config):
     from .m60_evaluation import cast_audit
 
     audit = []
-    with cast_audit(audit), scene(group, cfg, root, cpu, fault=out/f'{group}_fault.npz') as (collector, ck, init, warm):
+    with cast_audit(audit), scene(group, cfg, root, cpu, fault=out/f'{group}_fault.npz', setup=setup) as (
+            collector, ck, init, warm):
         learner, timing = collector.learner, collector.timing
         timing.on = False
         versions = {key: value._version for key, value in learner.pi.state_dict().items()}
@@ -673,22 +703,24 @@ def smoke(group, cfg, root, cpu, out, *, correct=False):
         if not record['pi_gradnorm'] > 0. or not all(math.isfinite(v) for v in record.values()):
             raise RuntimeError('冒烟联合更新未得到有效 Actor 梯度')
         details = collector.metrics()
-        if details['valid_transitions'] != details['online_transitions'] or any(n == 0 for n in details['reset_counts']):
+        if details['valid_transitions'] != details['online_transitions'] or (
+                setup is None and any(n == 0 for n in details['reset_counts'])):
             raise RuntimeError('冒烟未覆盖合法的 100% 在线 F1/F2/F3')
         return dict(group=group, envs=cfg['num_envs'], init_s=init, physics_warmup_s=warm,
-                    config=effective_config(group, cfg, ck, collector.pars) if correct else None,
+                    config=describe(group, cfg, ck, collector.pars) if correct else None,
                     weights_frozen=True, snapshot=archive, updates=record, optimizer_restore=checkpoint_roundtrip(collector),
                     world_prediction=prediction_metrics(collector) if correct else None,
                     parity=audit_data, cast_warnings=audit, **details, **snapshot_stats(collector), **telemetry())
 
 
-def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecycle=False):
+def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecycle=False, setup=None):
     from .m60_evaluation import cast_audit
 
     timing = PhaseTiming(DEVICE)
     timing.on = False
     audit, memory = [], []
-    with cast_audit(audit), scene(group, cfg, root, cpu, bank=bank, fault=out/f'{group}_fault.npz', timing=timing) as (
+    with cast_audit(audit), scene(group, cfg, root, cpu, bank=bank, fault=out/f'{group}_fault.npz', timing=timing,
+                                setup=setup) as (
             collector, _, init, warm):
         learner, p = collector.learner, collector.pars
         warm_at = perf_counter()
@@ -830,7 +862,7 @@ def check_release(out):
     return data
 
 
-def training_payload(collector, source, effective, progress):
+def training_payload(collector, source, effective, progress, schema='m6.0'):
     learner = collector.learner
     keys = ('physical_contract', 'task_contract', 'goal_contract', 'data_contract', 'policy_contract',
             'imagination_contract', 'robot', 'robot_contract', 'terrain_contract')
@@ -838,7 +870,7 @@ def training_payload(collector, source, effective, progress):
     knobs = {key: effective[key] for key in ('num_envs', 'seed', 'actor_lr', 'critic_lr')}
     knobs.update(lr=effective['wm_lr'], iterations=effective['joint_iterations'], ckpt_every=effective['checkpoint_every'])
     return legacy | training_state(learner) | dict(
-        schema='m6.0', iteration=progress['joint'], group=effective['group'], args=source['args'] | knobs,
+        schema=schema, iteration=progress['joint'], group=effective['group'], args=source['args'] | knobs,
         effective=effective, progress=progress, optimizer={n: o.state_dict() for n, o in learner.optimizers.items()},
         replay_restore='重建在线 Episode、Replay 和 Snapshot，延续网络、Adam 和学习率进度',
         rng_cpu=torch.get_rng_state(), rng_cuda=torch.cuda.get_rng_state(), reset_rng=collector.sim.curriculum_state())
@@ -856,10 +888,13 @@ TRAIN_COLUMNS = (
 )
 
 
-def train(args):
-    cfg = config_for(args.group, envs=args.num_envs, adaptation=args.adaptation, joint=args.joint)
-    check_release(args.out)
-    directory = args.out/GROUPS[args.group]
+def train(args, *, cfg=None, directory=None, setup=None, release=check_release, describe=effective_config,
+          schema='m6.0', evaluation='m60_evaluation', metadata=None, extra_columns=()):
+    if cfg is None:
+        cfg = config_for(args.group, envs=args.num_envs, adaptation=args.adaptation, joint=args.joint)
+    release(args.out)
+    if directory is None:
+        directory = args.out/GROUPS[args.group]
     ckpt_dir = directory/'checkpoints'
     last = ckpt_dir/'last.pt'
     if last.exists() != args.resume:
@@ -873,18 +908,23 @@ def train(args):
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
     cpu = solver()
-    with scene(args.group, cfg, args.reference_root, cpu, fault=directory/'physics_fault.npz', solver_torque=True) as (
-            collector, _, init, warm):
+    with scene(args.group, cfg, args.reference_root, cpu, fault=directory/'physics_fault.npz', solver_torque=True,
+               setup=setup) as (collector, _, init, warm):
         learner, timing = collector.learner, collector.timing
         timing.on = False
-        effective = effective_config(args.group, cfg, source, collector.pars)
+        if extra_columns:
+            timing.events.clear()
+            timing.host.clear()
+            timing.calls.clear()
+        effective = describe(args.group, cfg, source, collector.pars)
         progress = dict(adapt=0, joint=0, transitions=0, debt=0., time_s=0.)
         finished = False
         if args.resume:
             saved = torch.load(last, map_location='cpu', weights_only=False, mmap=True)
-            if saved.get('schema') != 'm6.0' or saved.get('group') != args.group:
-                raise ValueError('只可恢复同组 M6.0 检查点')
-            expected = saved['effective'] | dict(joint_iterations=effective['joint_iterations'])
+            if saved.get('schema') != schema or saved.get('group') != args.group:
+                raise ValueError(f'只可恢复同组 {schema} 检查点')
+            budget_keys = ('joint_iterations', 'wall_seconds')
+            expected = saved['effective'] | {k: effective[k] for k in budget_keys if k in effective}
             if effective != expected:
                 raise ValueError('恢复要求原任务、物理、环境规模和适应预算一致')
             progress = saved['progress'].copy()
@@ -896,27 +936,40 @@ def train(args):
             torch.set_rng_state(saved['rng_cpu'])
             torch.cuda.set_rng_state(saved['rng_cuda'])
             collector.sim.restore_curriculum(saved['reset_rng'])
+            if 'sampling_state' in progress:
+                collector.restore_sampling(progress['sampling_state'])
             collector.reset(collector.ref.provider.envs)
             del saved
-            print('已恢复权重、Normalizer、Adam 和轮次。重新建立 Online Replay 和 Snapshot。', flush=True)
+            print('已恢复权重、Normalizer、Adam 和轮次，重新建立 Episode、Replay 和 Snapshot。', flush=True)
         else:
-            worktree_dirty = os.getenv('M60_WORKTREE_DIRTY')
-            write_json(directory/'config.json', effective | dict(git_commit=os.getenv('M60_SOURCE_COMMIT') or None,
-                       worktree_dirty=None if worktree_dirty is None else worktree_dirty == '1',
-                       generator_commit=os.getenv('M60_GENERATOR_COMMIT') or None, dependencies=dependencies(),
-                       init_s=init, physics_warmup_s=warm, selection_seeds=selection_meta()))
+            if metadata is None:
+                worktree_dirty = os.getenv('M60_WORKTREE_DIRTY')
+                provenance = dict(git_commit=os.getenv('M60_SOURCE_COMMIT') or None,
+                                  worktree_dirty=None if worktree_dirty is None else worktree_dirty == '1',
+                                  generator_commit=os.getenv('M60_GENERATOR_COMMIT') or None,
+                                  selection_seeds=selection_meta())
+            else:
+                provenance = metadata(directory, effective, collector)
+            write_json(directory/'config.json', effective | provenance | dict(
+                dependencies=dependencies(), init_s=init, physics_warmup_s=warm))
         print(json.dumps(effective, ensure_ascii=False), flush=True)
         frozen = {key: value._version for key, value in learner.pi.state_dict().items()}
         at = perf_counter()-progress['time_s']
 
         def persist(name=None):
             progress['time_s'] = perf_counter()-at
-            save_checkpoint(last, training_payload(collector, source, effective, progress))
+            if setup is not None:
+                readings = collector.metrics()
+                progress['sampling'] = readings['gait_distribution']
+                progress['sampling_state'] = collector.sampling_state()
+                progress['control_diagnostics'] = {k: readings[k] for k in ('offline_bank', 'reference_reuse')
+                                                   if k in readings}
+            save_checkpoint(last, training_payload(collector, source, effective, progress, schema))
             if name:
                 link_checkpoint(last, ckpt_dir/name)
 
         def assess(iteration, *, end=False):
-            command = [sys.executable, '-u', '-m', 'supermimic.integration.m60_evaluation', 'periodic',
+            command = [sys.executable, '-u', '-m', f'supermimic.integration.{evaluation}', 'periodic',
                        '--group', args.group, '--iteration', str(iteration), '--out', str(args.out),
                        '--reference-root', str(args.reference_root)]
             subprocess.run(command+(['--last'] if end else []), check=True)
@@ -942,7 +995,8 @@ def train(args):
                 if old.get('stop'):
                     return 0
         with (directory/'train.csv').open('a', newline='') as log:
-            stream = csv.DictWriter(log, TRAIN_COLUMNS, extrasaction='ignore')
+            columns = TRAIN_COLUMNS if not extra_columns else tuple(k for k in TRAIN_COLUMNS if k != 'ik_fallback') + extra_columns
+            stream = csv.DictWriter(log, columns, extrasaction='ignore')
             if log.tell() == 0:
                 stream.writeheader()
             collect_time, total_time, collected, logged_updates = 0., 0., 0, 0
@@ -960,6 +1014,8 @@ def train(args):
                 progress['debt'] += 1/collector.pars.utd
                 steps = int(progress['debt'])
                 progress['debt'] -= steps
+                time_sample = bool(extra_columns) and (index == 1 or index % 25 == 0)
+                timing.on = time_sample
                 clock = perf_counter()
                 for k in range(steps):
                     collector.step(actor=actor, audit=k == 0 and index % 250 == 0)
@@ -968,6 +1024,7 @@ def train(args):
                 collect_time += perf_counter()-clock
                 stats = learner.update(collector.replay, collector.snapshots, timing, actor=actor,
                                        gradient_audit=actor and index % 250 == 0)
+                timing.on = False
                 progress['transitions'] += collector.sim.N*steps
                 progress[key] = index
                 collected += collector.sim.N*steps
@@ -989,13 +1046,22 @@ def train(args):
                                  collection_fps=collected/max(collect_time, 1e-9), total_fps=collected/max(total_time, 1e-9),
                                  it_per_s=logged_updates/max(perf_counter()-started, 1e-9),
                                  lr=learner.optimizers['wm'].param_groups[0]['lr'], actor_lr_effective=cfg['actor_lr'],
-                                 snapshot_live=snapshot['live_nodes'], snapshot_free=snapshot['free_nodes'],
-                                 snapshot_reclaimed=snapshot['reclaimed_nodes'], snapshot_copied=snapshot['copied_nodes'],
-                                 ik_fallback=snapshot['solver_levels'][-1])
+                                 snapshot_live=snapshot.get('live_nodes', 0), snapshot_free=snapshot.get('free_nodes', 0),
+                                 snapshot_reclaimed=snapshot.get('reclaimed_nodes', 0),
+                                 snapshot_copied=snapshot.get('copied_nodes', 0),
+                                 ik_fallback=snapshot.get('solver_levels', [None])[-1])
                     for i, clip in enumerate(TRAIN_NAMES):
                         for name, src in (('resets', 'reset_counts'), ('perturbed_resets', 'perturbed_resets'),
                                           ('transitions', 'transition_counts')):
                             state[f'{clip}/{name}'] = readings[src][i]
+                    if time_sample:
+                        sampled = {'reference_generation': 'reference_ready_ms', 'reset_refill': 'reset_refill_ms',
+                                   'snapshot_publish': 'snapshot_publish_ms'}
+                        state.update({sampled[p['module']]: p['host_s']*1000/p['calls']
+                                      for p in timing.results() if p['module'] in sampled})
+                        timing.events.clear()
+                        timing.host.clear()
+                        timing.calls.clear()
                     stream.writerow(readings | numbers | timing_now | state)
                     log.flush()
                     print(f'{stage} {index} 有效转移 {progress["transitions"]}，'
@@ -1027,6 +1093,10 @@ def train(args):
                             if prediction['step16']['normalized'] > max(2., 1.5*base):
                                 print('联合轮次边界处 16 步 WM 误差异常，已保存检查点及诊断', flush=True)
                                 return PROGRESS_EXIT
+                if cfg.get('wall_seconds') and perf_counter()-at >= cfg['wall_seconds']:
+                    progress['stop_reason'] = 'wall_clock'
+                    persist()
+                    return 0
         finished |= progress['joint'] >= joint_budget
         persist()
         return 0 if finished else PROGRESS_EXIT

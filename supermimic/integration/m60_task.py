@@ -209,13 +209,18 @@ class EpisodeSnapshots(SnapshotPool):
         self.data = self.data.new_empty((*self.data.shape[:-1], WIDTH+6))
 
 
+class ReferenceGenerationError(FloatingPointError):
+    """参考节点失败，与物理解算异常分开记录。"""
+
+
 class OnlineReference:
-    def __init__(self, task, motion, cpu, batch, device, commands, lengths, finite, *, bank=None, capture=True):
+    def __init__(self, task, motion, cpu, batch, device, commands, lengths, finite, *, bank=None, capture=True,
+                 generator_type=FiniteGenerator):
         self.task = make_task(task)
         self.commands = torch.as_tensor(commands, device=device, dtype=torch.float64)
         self.lengths = torch.as_tensor(lengths, device=device, dtype=torch.long)
         self.finite = torch.as_tensor(finite, device=device, dtype=torch.bool)
-        self.generator = None if bank is not None else FiniteGenerator(cpu, batch, device, capture=capture)
+        self.generator = None if bank is not None else generator_type(cpu, batch, device, capture=capture)
         cache = None
         if bank is None:
             cache = ElbowCache(self.generator, self.task.kin, motion, task)
@@ -224,13 +229,14 @@ class OnlineReference:
         self.provider = EpisodeProvider(bank, cache, self.finite, batch, device)
 
     @torch.no_grad()
-    def reset(self, envs, clips, nominal):
+    def reset(self, envs, clips, nominal, *, commands=None):
         online = self.generator is not None
         self.provider.reset(envs, clips, torch.full_like(envs, online, dtype=torch.bool))
         if online and len(envs):
             g = self.generator
             g.finite[envs] = self.finite[clips]
-            g.reset(envs, pack_initial(g, nominal, g.envs[:len(envs)], mat_to_quat), self.commands[clips])
+            command = self.commands[clips] if commands is None else commands
+            g.reset(envs, pack_initial(g, nominal, g.envs[:len(envs)], mat_to_quat), command)
             self.check_window(envs)
 
     def check_window(self, envs):
@@ -238,8 +244,9 @@ class OnlineReference:
         good = g.ensure_future()
         if not bool(good[envs].all()):
             failed = envs[~good[envs]]
-            raise FloatingPointError(f'在线参考补窗失败，环境 {failed.tolist()}，'
-                                     f'节点 {g.failure_tick[failed].tolist()}，原因 {g.failure[failed].tolist()}')
+            raise ReferenceGenerationError(f'在线参考补窗失败，环境 {failed.tolist()}，'
+                                           f'步态 {g.request[failed].tolist()}，节点 {g.failure_tick[failed].tolist()}，'
+                                           f'原因 {g.failure[failed].tolist()}')
 
     def advance(self, running):
         if self.generator is not None:
