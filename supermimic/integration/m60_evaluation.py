@@ -124,7 +124,7 @@ def cast_audit(records):
 
 
 @torch.no_grad()
-def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None, observe=None):
+def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None, observe=None, replan=None):
     device = motion.q.device
     ids = torch.arange(len(cases), device=device)
     frames = motion.clip_start[ids.new_tensor([c.initial_clip for c in cases])]
@@ -155,6 +155,8 @@ def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None, observe=Non
             cmd = (.14, 5/6, 0.) if tick in (200, 700) else (.20, 10/9, 0.)
             g.set_commands(dynamic, g.fk.tensor(cmd).expand(len(dynamic), -1))
             online.check_window(dynamic)
+        if replan is not None:
+            replan(tick, online)
         ticket = online.provider.issue(f)
         ref = ticket.sample(f[:, None], (*REWARD_FIELDS, 'phase'))
         # 原始发布值也保留终止前的相位和末段速度。
@@ -381,7 +383,7 @@ def summarize(data, case, group, env, kin):
 
 
 def evaluate_batch(paths, cases, root, cpu, *, configuration=config_for, example_name=None, verbose=True,
-                   prediction=False, transition_observers=None, trace_observer=None):
+                   prediction=False, transition_observers=None, trace_observer=None, replanners=None):
     from isaaclab.app import launch_simulation
     from ..kinematics import RobotKinematics
     from roban_motion.m312_rollout import _warmup
@@ -404,7 +406,8 @@ def evaluate_batch(paths, cases, root, cpu, *, configuration=config_for, example
             sim = M4TrackingSim(physics, len(cases), motion, task, eval_mode=True, goals=task.goals)
             _warmup(sim, 'cuda:0')
             observer = transition_observers.get(ident) if transition_observers is not None else None
-            initial, traces = rollout(sim, motion, task, pi, pars, cpu, cases, wm=wm, observe=observer)
+            replan = replanners.get(ident) if replanners is not None else None
+            initial, traces = rollout(sim, motion, task, pi, pars, cpu, cases, wm=wm, observe=observer, replan=replan)
         if anchor is None:
             anchor = initial, {key: traces[key] for key in REFERENCE_KEYS}
         else:

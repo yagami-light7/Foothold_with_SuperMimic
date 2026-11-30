@@ -82,24 +82,26 @@ def gait_phase(kind, tick):
 
 
 class EpisodeAudit:
-    def __init__(self, runtime, steps):
+    def __init__(self, runtime, steps, *, kind=None):
         self.long = ~runtime.finite
+        self.kind = self.long.long() if kind is None else kind
         self.meta = runtime.lengths
-        self.samples = {k: self.meta.new_zeros((2, len(PHASES))) for k in STAGES}
-        self.reset_kind = self.meta.new_zeros((2, 4))
-        self.perturbed = self.meta.new_zeros(2)
+        groups = int(self.kind.max())+1
+        self.samples = {k: self.meta.new_zeros((groups, len(PHASES))) for k in STAGES}
+        self.reset_kind = self.meta.new_zeros((groups, 4))
+        self.perturbed = self.meta.new_zeros(groups)
         self.ends = self.meta.new_zeros(4)
         self.duration = self.meta.new_zeros(2, dtype=torch.float64)
         self.phase = self.meta.new_zeros((steps, len(runtime.provider.envs)), dtype=torch.uint8)
 
     def reset(self, clips, category, end, requested, perturbed):
-        long = self.long[clips].long()
-        self.reset_kind.flatten().scatter_add_(0, long*4+category, torch.ones_like(clips))
-        self.perturbed.scatter_add_(0, long, perturbed.long())
-        self.duration += torch.stack((requested, end*CONTROL_DT)).mul(long).sum(-1)
+        kind = self.kind[clips]
+        self.reset_kind.flatten().scatter_add_(0, kind*4+category, torch.ones_like(clips))
+        self.perturbed.scatter_add_(0, kind, perturbed.long())
+        self.duration += torch.stack((requested, end*CONTROL_DT)).mul(kind != 0).sum(-1)
 
     def record(self, stage, clips, phase, weights=None):
-        index = self.long[clips].long()*len(PHASES)+phase.long()
+        index = self.kind[clips]*len(PHASES)+phase.long()
         weights = torch.ones_like(index) if weights is None else weights.long()
         self.samples[stage].flatten().scatter_add_(0, index.flatten(), weights.flatten())
 
@@ -119,19 +121,20 @@ class EpisodeAudit:
         resets = [sum(g) for g in commands]
         ending, timed, fall, manual = self.ends.tolist()
         perturb = self.perturbed.tolist()
-        duration = (self.duration/max(1, resets[1])).tolist()
+        n_long = sum(resets[1:])
+        duration = (self.duration/max(1, n_long)).tolist()
         return dict(samples=samples, phases=list(PHASES), reset_commands=commands, resets=resets,
                     perturbed_resets=perturb, reference_end=ending, time_limit=timed, fall=fall, forced_reset=manual,
-                    requested_duration_s=duration[0] if resets[1] else None,
-                    effective_duration_s=duration[1] if resets[1] else None)
+                    requested_duration_s=duration[0] if n_long else None,
+                    effective_duration_s=duration[1] if n_long else None)
 
 
 class MixedCollector(ContinuousCollector):
     def __init__(self, sim, runtime, original, learner, pars, timing, fault, *, cfg, mapping, offset,
-                 solver_torque=False):
+                 solver_torque=False, episode_kind=None):
         self.duration_rng = torch.Generator(device=sim.device).manual_seed(cfg['seed']+cfg['duration_seed_offset'])
         self.offset = offset
-        self.episodes = EpisodeAudit(runtime, pars.buffer_steps)
+        self.episodes = EpisodeAudit(runtime, pars.buffer_steps, kind=episode_kind)
         super().__init__(sim, runtime, original, learner, pars, timing, fault, cfg=cfg, catalogue=None,
                          mapping=mapping, bank_details=None, solver_torque=solver_torque)
         learner.sample_audit = self.record_sample
@@ -178,14 +181,14 @@ class MixedCollector(ContinuousCollector):
         data = self.episodes.report()
         result['gait_distribution']['episodes'] = data
         result['episode_distribution'] = data
-        result.update({'short/resets': data['resets'][0], 'long/resets': data['resets'][1],
-                       'long/perturbed_resets': data['perturbed_resets'][1],
+        result.update({'short/resets': data['resets'][0], 'long/resets': sum(data['resets'][1:]),
+                       'long/perturbed_resets': sum(data['perturbed_resets'][1:]),
                        'reference_timeouts': data['time_limit'], 'manual_resets': data['forced_reset'],
                        'long/request_duration_s': data['requested_duration_s'],
                        'long/effective_duration_s': data['effective_duration_s']})
-        for stage, (short, long) in data['samples'].items():
-            result[f'long/{stage}'] = sum(long)
-            result.update({f'{stage}/{label}': short[i]+long[i] for i, label in enumerate(PHASES)})
+        for stage, groups in data['samples'].items():
+            result[f'long/{stage}'] = sum(map(sum, groups[1:]))
+            result.update({f'{stage}/{label}': sum(row[i] for row in groups) for i, label in enumerate(PHASES)})
         return result
 
     @torch.no_grad()

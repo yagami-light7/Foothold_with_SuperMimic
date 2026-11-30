@@ -1,0 +1,15 @@
+{
+  "adaptation_iterations": 300,
+  "joint_iterations": 6000,
+  "max_joint_iterations": 6000,
+  "actor_lr": 0.00002,
+  "checkpoint_every": 100,
+  "episode_probabilities": [0.5, 0.25, 0.25],
+  "long_duration_s": [20.0, 30.0],
+  "command_interval_s": [4.0, 6.0],
+  "command_min_delta": [0.010, 0.045],
+  "command_tail_s": 3.6,
+  "duration_seed_offset": 62201,
+  "schedule_seed_offset": 62203,
+  "change_seed_offset": 62207
+}

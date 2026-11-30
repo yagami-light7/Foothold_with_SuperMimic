@@ -7,6 +7,7 @@ profile=${ROBAN_TRAIN_PROFILE:-61}
 case "$profile" in
     61) milestone=M6.1; out=outputs/m6_1; online=online_continuous ;;
     621) milestone=M6.2.1; out=outputs/m6_2_1; online=online_mixed ;;
+    622) milestone=M6.2.2; out=outputs/m6_2_2; online=online_dynamic ;;
     *) exit 2 ;;
 esac
 launcher=tools/run_m${profile}_training.sh
@@ -50,7 +51,10 @@ if [[ "${M61_IN_CONTAINER:-0}" == 1 ]]; then
             [[ -f "$marker" ]] || exit 1
             exit "$(<"$marker")" ;;
         test)
-            if [[ "$profile" == 621 ]]; then
+            if [[ "$profile" == 622 ]]; then
+                python -u tools/test_m622.py
+            fi
+            if [[ "$profile" != 61 ]]; then
                 python -u tools/test_m621.py
             fi
             python -u tools/test_m61.py
@@ -73,12 +77,23 @@ case "$mode" in
         printf '%s tmux %s\n' "$milestone" "${running:-inactive}"
         docker ps --filter "name=^/$evaluation$" --format '{{.Names}} {{.Status}}'
         groups=(online)
-        [[ "$profile" == 621 ]] || groups+=(offline_fixed offline_continuous online_paired)
+        [[ "$profile" != 61 ]] || groups+=(offline_fixed offline_continuous online_paired)
         for group in "${groups[@]}"; do
             directory="$(run_dir "$group")"
             if [[ -f "$directory/train.exitcode" ]]; then
                 printf '%s %s\n' "$group" "$(<"$directory/train.exitcode")"
-                [[ ! -s "$directory/train.csv" ]] || tail -n 1 "$directory/train.csv"
+                if [[ -s "$directory/train.csv" ]]; then
+                    if [[ "$profile" == 622 ]]; then
+                        python3 -c 'import csv,sys; r=list(csv.DictReader(open(sys.argv[1])))[-1]; print(r["stage"],r["stage_iteration"],"transitions",r["sim_steps"],"effective commands",r["commands/effective"])' \
+                            "$directory/train.csv"
+                    else
+                        tail -n 1 "$directory/train.csv"
+                    fi
+                fi
+            fi
+            if [[ -s "$directory/swanlab_sync_status.json" ]]; then
+                python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print("SwanLab",s["status"],"step",s.get("last_step",-1))' \
+                    "$directory/swanlab_sync_status.json"
             fi
         done
         exit ;;
@@ -101,7 +116,7 @@ case "$mode" in
     train|--dry-run|preflight|generator-check|diagnostics|baseline|benchmark|smoke|lifecycle|control-check|ready|evaluate|render|plot|test) ;;
     *) fail "未知命令 $mode" ;;
 esac
-[[ "$profile" != 621 || "$group" == online ]] || fail 'M6.2.1 仅运行在线混合组'
+[[ "$profile" == 61 || "$group" == online ]] || fail "$milestone 仅运行在线组"
 
 image=${DOCKER_IMAGE:-supermimic:latest}
 docker image inspect "$image" >/dev/null ||
@@ -162,12 +177,13 @@ if [[ "$mode" == train ]]; then
     for attempt in {1..100}; do
         if docker exec "$cid" tmux -L "$session" has-session -t "$session" 2>/dev/null; then
             printf '%s tmux 已启动 %s\n' "$milestone" "$session"
-            if [[ "$profile" == 621 ]]; then
+            if [[ "$profile" != 61 ]]; then
                 # 独立的宿主进程上传指标，训练容器继续使用本地 CSV。
                 if [[ ! -s "$directory/swanlab_sync.pid" ]] ||
                     ! kill -0 "$(<"$directory/swanlab_sync.pid")" 2>/dev/null; then
                     nohup setsid bash "$launcher" swanlab --container "$session" --session "$session" \
-                        --experiment_name M6.2.1-online-mixed </dev/null >/dev/null 2>&1 &
+                        --tmux_socket "$session" --experiment_name "$milestone-${online//_/-}" \
+                        </dev/null >/dev/null 2>&1 &
                 fi
             fi
             exit

@@ -73,7 +73,9 @@ M60_METRICS = {k: METRICS[k] for k in ('sim_steps', 'wm_loss', 'pi_loss', 'v_los
     'gpu_used_mib': 'Performance/GPUUsedMiB',
 }
 LONG_EPISODE_COUNTS = ('long/resets', 'long/transition', 'long/actor', 'long/critic', 'long/wm_window',
-                       'long/wm', 'reference_timeouts', 'falls', 'reference_ends')
+                       'long/wm', 'reference_timeouts', 'falls', 'reference_ends', 'dynamic/reset',
+                       'dynamic/transition', 'commands/requested', 'commands/effective',
+                       'commands/effective_delay_ms')
 
 
 def read_latest_run(csv_path):
@@ -149,17 +151,17 @@ def evaluation_metrics(summary):
     return values
 
 
-def training_exit_code(run_dir, container=None, session=None):
+def training_exit_code(run_dir, container=None, session=None, socket=None):
     marker = run_dir / 'train.exitcode'
     if marker.exists():
         code = marker.read_text().strip()
         if code != 'running':
             return int(code)
     if container:
-        result = subprocess.run(
-            ['docker', 'exec', container, 'tmux', 'has-session', '-t', f'={session}'],
-            capture_output=True, timeout=15,
-        )
+        command = ['docker', 'exec', container, 'tmux']
+        if socket:
+            command.extend(('-L', socket))
+        result = subprocess.run(command+['has-session', '-t', f'={session}'], capture_output=True, timeout=15)
         if result.returncode:
             # Also covers a stopped container or forcibly killed tmux session.
             return 1
@@ -207,7 +209,7 @@ def sync_run(args, swanlab):
             config = json.loads(config_path.read_text())
             break
         except (FileNotFoundError, json.JSONDecodeError):
-            if training_exit_code(run_dir, args.container, args.session) is not None:
+            if training_exit_code(run_dir, args.container, args.session, args.tmux_socket) is not None:
                 raise RuntimeError(f'Training exited before writing {config_path}')
             if time.monotonic() >= deadline:
                 raise TimeoutError(f'Timed out waiting for {config_path}')
@@ -260,7 +262,7 @@ def sync_run(args, swanlab):
         status('running')
         while True:
             # Read completion first, then drain the final CSV after the writer exited.
-            code = training_exit_code(run_dir, args.container, args.session)
+            code = training_exit_code(run_dir, args.container, args.session, args.tmux_socket)
             header, rows = read_latest_run(csv_path)
             if active_header is None:
                 active_header = header
@@ -440,6 +442,7 @@ def main():
     parser.add_argument('--completion_marker', action='store_true', help='Wait for train.exitcode, even after the last metric')
     parser.add_argument('--container', help='Also detect when a Docker training session disappears')
     parser.add_argument('--session')
+    parser.add_argument('--tmux_socket', help='训练 tmux 会话使用的命名 socket')
     parser.add_argument('--poll_seconds', type=float, default=5)
     parser.add_argument('--startup_timeout', type=float, default=300)
     parser.add_argument('--check', action='store_true', help='Check SDK/login without creating a cloud experiment')
@@ -451,11 +454,23 @@ def main():
     if not args.check and not args.run_dir:
         parser.error('--run_dir is required')
     signal.signal(signal.SIGTERM, stop_sync)
-    swanlab = load_swanlab(args.mode, authenticate=args.check, core_only=args.core_only)
-    if args.check:
-        print(f'PASS: SwanLab SDK ready ({args.mode})' + ('; cloud authentication checked' if args.mode == 'online' else ''))
-        return
-    sync_run(args, swanlab)
+    try:
+        swanlab = load_swanlab(args.mode, authenticate=args.check, core_only=args.core_only)
+        if args.check:
+            print(f'PASS: SwanLab SDK ready ({args.mode})' + ('; cloud authentication checked' if args.mode == 'online' else ''))
+            return
+        sync_run(args, swanlab)
+    except Exception as exc:
+        # SDK 装载及训练配置等待早于网络初始化，也应留下可核对的结果。
+        if args.run_dir and args.run_dir.is_dir():
+            status_path = args.run_dir/'swanlab_sync_status.json'
+            if not status_path.exists():
+                temporary = status_path.with_suffix('.json.tmp')
+                temporary.write_text(json.dumps(dict(status='failed', last_step=-1, mode=args.mode,
+                    project=args.project, error_type=type(exc).__name__,
+                    updated_at=datetime.now(timezone.utc).isoformat()), ensure_ascii=False)+'\n')
+                temporary.replace(status_path)
+        raise
 
 
 if __name__ == '__main__':

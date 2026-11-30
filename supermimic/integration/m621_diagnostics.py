@@ -72,8 +72,8 @@ class Capture:
 
 
 @torch.no_grad()
-def fixed_predictions(out, wm, task):
-    meta, data = load_archive(out/'wm_diagnostic.npz')
+def fixed_predictions(out, wm, task, *, archive='wm_diagnostic.npz', cohorts=None):
+    meta, data = load_archive(out/archive)
     if not meta or not len(data.get('s', ())):
         raise RuntimeError('固定 WM 诊断集不存在或为空')
     device = task.default_q.device
@@ -113,13 +113,16 @@ def fixed_predictions(out, wm, task):
     keys = ('normalized', 'root_m', 'foot_m', 'root_orientation_deg', 'reward_gap')
     values = {k: np.concatenate(v) for k, v in errors.items()}
     labels = meta['windows']
-    groups = dict(all=np.ones(len(labels), dtype=bool),
-                  short=np.array([r['case'] != 'L_G06_30' for r in labels]),
-                  long_steady=np.array([r['steady'] for r in labels]),
-                  G06=np.array([r['case'] == 'L_G06_30' for r in labels]),
-                  G20=np.array([r['case'] == 'G20' for r in labels]),
-                  nominal=np.array([not r['perturb'] for r in labels]),
-                  perturbed=np.array([r['perturb'] for r in labels]))
+    groups = dict(all=np.ones(len(labels), dtype=bool))
+    if cohorts is None:
+        groups.update(short=np.array([r['case'] != 'L_G06_30' for r in labels]),
+                      long_steady=np.array([r['steady'] for r in labels]),
+                      G06=np.array([r['case'] == 'L_G06_30' for r in labels]),
+                      G20=np.array([r['case'] == 'G20' for r in labels]),
+                      nominal=np.array([not r['perturb'] for r in labels]),
+                      perturbed=np.array([r['perturb'] for r in labels]))
+    else:
+        groups.update(cohorts(labels))
     if not all(x.any() for x in groups.values()):
         raise RuntimeError('固定 WM 诊断集缺少一种预定工况')
     stats = {group: dict(windows=int(mask.sum())) | {

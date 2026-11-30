@@ -141,6 +141,8 @@ class OnlineLearner(Learner):
                 torch._assert_async((ticket.first == s['f']).all(), 'Replay 采集时钟与快照不符')
                 if record and self.sample_audit is not None:
                     self.sample_audit('actor', ticket.clip, index=(row, env), actor=actor)
+                if record and getattr(self, 'measure_reward_gap', False):
+                    s['recorded_reward'] = replay.data['r'][row, env]
                 return s, h, ticket
         raise RuntimeError('没有足够的本 Episode 内 16 步想象起点')
 
@@ -233,6 +235,9 @@ class OnlineLearner(Learner):
                 end = reference_end_tick(snapshots.provider, ticket.clip)
                 loss, x, r, d, immediate, bootstrap = self.simulation(start, history, ticket, end)
                 torch._assert_async(loss.isfinite(), 'Actor Loss 非有限')
+                if 'recorded_reward' in start:
+                    metrics.update(real_rew_at_actor_starts=start['recorded_reward'].mean().detach(),
+                                   imag_real_reward_gap=(r[0].detach()-start['recorded_reward']).mean())
                 pn = loss.new_zeros(())
                 if actor:
                     if gradient_audit:
@@ -693,7 +698,7 @@ def checkpoint_roundtrip(collector, directory=None):
         return write_seconds
 
 
-def smoke(group, cfg, root, cpu, out, *, correct=False, setup=None, describe=effective_config):
+def smoke(group, cfg, root, cpu, out, *, correct=False, setup=None, describe=effective_config, exercise=None):
     from .m60_evaluation import cast_audit
 
     audit = []
@@ -710,6 +715,7 @@ def smoke(group, cfg, root, cpu, out, *, correct=False, setup=None, describe=eff
             raise RuntimeError('前置适应期间 Actor 或 Normalizer 被更新')
         torch._assert_async((adaptation[-1]['wm_gradnorm'] > 0) & (adaptation[-1]['critic_gradnorm'] > 0),
                             '适应阶段需要有效 WM/Critic 更新')
+        verification = {} if exercise is None else exercise(collector)
         audit_data = parity(collector) if correct else None
         joint = []
         for k in range(2):
@@ -730,17 +736,19 @@ def smoke(group, cfg, root, cpu, out, *, correct=False, setup=None, describe=eff
                     weights_frozen=True, snapshot=archive, updates=record, optimizer_restore=True,
                     checkpoint_write_s=write_s,
                     world_prediction=prediction_metrics(collector) if correct else None,
-                    parity=audit_data, cast_warnings=audit, **details, **snapshot_stats(collector), **telemetry())
+                    parity=audit_data, cast_warnings=audit, **verification, **details, **snapshot_stats(collector),
+                    **telemetry())
 
 
-def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecycle=False, setup=None, verify=None):
+def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecycle=False, setup=None, verify=None,
+            solver_torque=False):
     from .m60_evaluation import cast_audit
 
     timing = PhaseTiming(DEVICE)
     timing.on = False
     audit, memory = [], []
     with cast_audit(audit), scene(group, cfg, root, cpu, bank=bank, fault=out/f'{group}_fault.npz', timing=timing,
-                                setup=setup) as (
+                                setup=setup, solver_torque=solver_torque) as (
             collector, _, init, warm):
         learner, p = collector.learner, collector.pars
         warm_at = perf_counter()
@@ -911,7 +919,9 @@ TRAIN_COLUMNS = (
 
 
 def train(args, *, cfg=None, directory=None, setup=None, release=check_release, describe=effective_config,
-          schema='m6.0', evaluation='m60_evaluation', metadata=None, extra_columns=(), fixed_diagnostic=None):
+          schema='m6.0', evaluation='m60_evaluation', metadata=None, extra_columns=(), fixed_diagnostic=None,
+          adaptation_check=None, joint_wm_guard=True, extra_short_eval=(100,), initial_aliases=(),
+          update_fault=None):
     if cfg is None:
         cfg = config_for(args.group, envs=args.num_envs, adaptation=args.adaptation, joint=args.joint)
     release(args.out)
@@ -1023,10 +1033,12 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
 
         def short_boundary(iteration):
             return (iteration % cfg['short_evaluation_every'] == 0 or iteration == joint_budget or
-                    (fixed_diagnostic is not None and iteration == 100))
+                    (fixed_diagnostic is not None and iteration in extra_short_eval))
 
         if not args.resume:
             persist('initial.pt')
+            for alias in initial_aliases:
+                link_checkpoint(ckpt_dir/'initial.pt', ckpt_dir/f'{alias}.pt')
         for k in range(collector.pars.warmup_steps):
             if STOP:
                 persist()
@@ -1071,15 +1083,20 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                 if update % 25 == 0:
                     torch.cuda.synchronize()
                 collect_time += perf_counter()-clock
-                stats = learner.update(collector.replay, collector.snapshots, timing, actor=actor,
-                                       gradient_audit=actor and index % 250 == 0)
+                try:
+                    stats = learner.update(collector.replay, collector.snapshots, timing, actor=actor,
+                                           gradient_audit=actor and index % 250 == 0)
+                except (RuntimeError, FloatingPointError) as exc:
+                    if update_fault is not None:
+                        update_fault(collector, exc, stage, index)
+                    raise
                 timing.on = False
                 progress['transitions'] += collector.sim.N*steps
                 progress[key] = index
                 collected += collector.sim.N*steps
                 logged_updates += 1
                 total_time += perf_counter()-clock
-                milestone = index % cfg['checkpoint_every'] == 0 or (actor and index in (100, joint_budget))
+                milestone = index % cfg['checkpoint_every'] == 0 or (actor and (index == 100 or short_boundary(index)))
                 adaptation_end = not actor and index == adapt_budget
                 if not actor and (milestone or adaptation_end):
                     if any(learner.pi.state_dict()[name]._version != version for name, version in frozen.items()):
@@ -1105,7 +1122,7 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                             state[f'{clip}/{name}'] = readings[src][i]
                     if time_sample:
                         sampled = {'reference_generation': 'reference_ready_ms', 'reset_refill': 'reset_refill_ms',
-                                   'snapshot_publish': 'snapshot_publish_ms'}
+                                   'snapshot_publish': 'snapshot_publish_ms', 'command_replan': 'command_replan_ms'}
                         state.update({sampled[p['module']]: p['host_s']*1000/p['calls']
                                       for p in timing.results() if p['module'] in sampled})
                         timing.events.clear()
@@ -1126,7 +1143,11 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                     if adaptation_end:
                         initial = progress['initial_prediction']['step16']['normalized']
                         later = prediction['step16']['normalized']
-                        progress['adaptation_accepted'] = math.isfinite(later) and later <= max(2., 1.5*initial)
+                        if adaptation_check is None:
+                            progress['adaptation_accepted'] = math.isfinite(later) and later <= max(2., 1.5*initial)
+                        else:
+                            progress['adaptation_accepted'] = adaptation_check(
+                                progress['initial_prediction'], prediction, stats)
                     name = f'iter_{index:04d}.pt' if actor else f'adapt_{index:04d}.pt'
                     persist(name)
                     if adaptation_end and not progress['adaptation_accepted']:
@@ -1137,7 +1158,7 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                         if decision.get('stop'):
                             finished = True
                             break
-                        if index % cfg['long_evaluation_every'] == 0 and index < joint_budget:
+                        if joint_wm_guard and index % cfg['long_evaluation_every'] == 0 and index < joint_budget:
                             base = progress['initial_prediction']['step16']['normalized']
                             if prediction['step16']['normalized'] > max(2., 1.5*base):
                                 print('联合轮次边界处 16 步 WM 误差异常，已保存检查点及诊断', flush=True)
