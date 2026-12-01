@@ -113,7 +113,7 @@ def switch_metrics(entry, data, row, events, boundary):
     return event
 
 
-def evaluate_scripts(paths,cases,root,cpu,*,capture=None,example=None,fail_fast=False):
+def evaluate_scripts(paths,cases,root,cpu,*,capture=None,example=None,fail_fast=False,trace_metrics=None):
     traces={g:ScriptTrace(cases) for g in paths}
     switches, misses = [], []
     def observe(group,case,row,events,data):
@@ -123,7 +123,8 @@ def evaluate_scripts(paths,cases,root,cpu,*,capture=None,example=None,fail_fast=
             boundary=(records[j+1]['effective_tick'] if j+1<len(records) else case.steps+1)
             meta={k:row[k] for k in ('group','case','seed','perturb','env')}
             switches.append(meta|switch_metrics(entry,data,row,events,boundary))
-        return phase_summary(group,case,row,events,data)
+        extra = trace_metrics(group,case,row,events,data) if trace_metrics is not None else {}
+        return phase_summary(group,case,row,events,data) | extra
     try:
         result=evaluate_batch(paths,cases,root,cpu,configuration=lambda _:config_for(),
                               example_name=example or (lambda *_:None),verbose=False,
@@ -314,7 +315,22 @@ def evaluate(out,root):
         write_json(lock, selected)
     checkpoint = f'iter_{selected["comparison_iteration"]:04d}.pt'
     paths = BASELINES | {'M622': ('online', directory/'checkpoints'/checkpoint)}
-    batches = [(f'{suite}:{i}', suite, batch) for suite,cases in final_cases().items()
+    print(f'终评正式最佳 {selected["iteration"]}，微调对照 {selected["comparison_iteration"]}', flush=True)
+
+    def demo(group,case):
+        return group if (case.name,case.seed,case.perturb) == DEMO else None
+
+    def write_demo(media):
+        save_archive(archive, dict(case=DEMO[0],seed=DEMO[1],perturb=DEMO[2],
+                                   iteration=selected['comparison_iteration'],official_iteration=selected['iteration']),
+                     {f'{group}_{field}':x for group,track in media.items() for field,x in track.items()})
+
+    return write_final_batches(final,root,paths,final_cases(),selected,demo,write_demo)
+
+
+def write_final_batches(final,root,paths,suites,selected,demo,write_demo,roll=evaluate_scripts):
+    lock, archive = final/'selected.json', final/'gait_preview.npz'
+    batches = [(f'{suite}:{i}', suite, batch) for suite,cases in suites.items()
                for i,batch in enumerate(by_duration(cases))]
     completed = selected['batches']
     files = {name: final/f'{name}.csv' for name in ('trials','footsteps','commands')}
@@ -329,26 +345,20 @@ def evaluate(out,root):
         if not archive.is_file():
             raise RuntimeError('终评结果缺少对比轨迹')
         return
-    print(f'终评正式最佳 {selected["iteration"]}，同协议微调对照 {selected["comparison_iteration"]}，'
-          f'{len(completed)}/{len(batches)} 批已存', flush=True)
+    print(f'独立复评 {len(completed)}/{len(batches)} 批已存', flush=True)
     cpu = solver()
-
-    def demo(group,case):
-        return group if (case.name,case.seed,case.perturb) == DEMO else None
 
     for key,suite,batch in batches:
         if key in completed:
             continue
-        trial,steps,commands,_,media = evaluate_scripts(paths,batch,root,cpu,example=demo)
+        trial,steps,commands,_,media = roll(paths,batch,root,cpu,example=demo)
         payload = dict(trials=trial, footsteps=steps, commands=commands)
         for name,items in payload.items():
             if items:
                 results[name].extend(dict(suite=suite,batch=key)|r for r in items)
                 write_results(files[name], results[name])
         if media:
-            save_archive(archive, dict(case=DEMO[0],seed=DEMO[1],perturb=DEMO[2],
-                                       iteration=selected['comparison_iteration'],official_iteration=selected['iteration']),
-                         {f'{group}_{field}':x for group,track in media.items() for field,x in track.items()})
+            write_demo(media)
         # 三份结果写稳后登记批次。中断后的未登记行会在续跑时重算。
         completed[key] = {name: len(items) for name,items in payload.items()}
         write_json(lock, selected)

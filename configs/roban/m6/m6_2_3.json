@@ -1,0 +1,7 @@
+{
+  "actor_bootstrap_beta": {"a": 1.0, "b": 0.25, "c": 0.0},
+  "joint_iterations": 1000,
+  "short_evaluation_every": 250,
+  "long_evaluation_every": 500,
+  "checkpoint_every": 100
+}

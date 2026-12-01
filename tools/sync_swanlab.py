@@ -57,6 +57,7 @@ CORE_CONFIG_KEYS = {
     'action_noise', 'm34_straight_iters', 'm34_eval_every', 'amp', 'seed',
     'motion_obs_mode', 'obs_dim', 'motion_reward_config',
     'wall_seconds', 'm50_adaptation_iters', 'm51_group', 'm51_critic_warmup', 'm52_group', 'm53_group',
+    'actor_bootstrap_beta', 'ablation_branch', 'joint_iterations', 'adaptation_iterations',
 }
 CORE_METRICS = {key: METRICS[key] for key in (
     'wm_loss', 'pi_loss', 'v_loss', 'sim_rew', 'ep_ret_norm', 'ep_len',
@@ -285,6 +286,19 @@ def sync_run(args, swanlab):
                     if m60 and row.get('long/resets'):
                         # 保留长短采样及终止计数，便于把采集变化与学习指标对应。
                         values.update({f'Episode/{k}': float(row[k]) for k in LONG_EPISODE_COUNTS if row.get(k)})
+                    if m60 and row.get('curriculum_stage'):
+                        for key in ('curriculum_stage', 'curriculum_range_fraction', 'commands/effective'):
+                            values[f'Curriculum/{key}'] = float(row[key])
+                    if m60 and 'actor_bootstrap_beta' in config:
+                        # 梯度只在审计轮记录，每个值沿用本地 CSV 的口径。
+                        for key in ('actor_reward_gradnorm', 'actor_bootstrap_gradnorm',
+                                    'actor_weighted_bootstrap_gradnorm', 'actor_bootstrap_reward_ratio',
+                                    'actor_grad_cosine', 'actor_update_norm', 'actor_imagined_return',
+                                    'actor_bootstrap', 'fixed_actor_reward_gradnorm',
+                                    'fixed_actor_bootstrap_gradnorm', 'fixed_actor_weighted_bootstrap_gradnorm',
+                                    'fixed_actor_total_gradnorm', 'fixed_actor_grad_cosine'):
+                            if row.get(key) not in (None, ''):
+                                values[f'Bootstrap/{key}'] = float(row[key])
                     if not core_only:
                         values.update({name: float(row[key]) for key, name in OPTIONAL_METRICS.items()
                                        if row.get(key) not in (None, '')})

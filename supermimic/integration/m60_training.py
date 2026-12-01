@@ -98,6 +98,9 @@ class OnlineLearner(Learner):
         device = task.default_q.device
         self.error_floor = state_error_floor(device)
         self.value_upper = return_upper_bound(task.max_step_reward, pars.gamma)
+        self.actor_bootstrap_beta = float(config.get('actor_bootstrap_beta', 1.))
+        if not math.isfinite(self.actor_bootstrap_beta) or self.actor_bootstrap_beta < 0.:
+            raise ValueError('Actor Bootstrap 系数必须是有限非负数')
         self.sample_audit = None
 
     def learning_rate(self, update):
@@ -193,7 +196,31 @@ class OnlineLearner(Learner):
                                             xi.repeat(self.horizon+1, 1), command=ticket.repeat(self.horizon+1),
                                             ep_step=flat(eps))
             features = torch.cat((features, flat(goals).detach()), -1).view(self.horizon+1, len(f), -1)
-        return -(immediate+bootstrap).mean(), features, reward, terminal, immediate, bootstrap
+        return self.actor_objective(immediate, bootstrap), features, reward, terminal, immediate, bootstrap
+
+    def actor_objective(self, immediate, bootstrap):
+        # 保留原系数下的运算顺序。零系数时省去末端价值的反传。
+        if self.actor_bootstrap_beta == 1.:
+            return -(immediate+bootstrap).mean()
+        if self.actor_bootstrap_beta == 0.:
+            return -immediate.mean()
+        return -(immediate+self.actor_bootstrap_beta*bootstrap).mean()
+
+    def actor_gradient_metrics(self, immediate, bootstrap):
+        parameters = tuple(self.pi.parameters())
+        reward = torch.autograd.grad(-immediate.mean(), parameters, retain_graph=True, allow_unused=True)
+        terminal = torch.autograd.grad(-bootstrap.mean(), parameters, retain_graph=True, allow_unused=True)
+        zero = immediate.new_zeros(())
+        rn = sum((v.square().sum() for v in reward if v is not None), zero).sqrt()
+        bn = sum((v.square().sum() for v in terminal if v is not None), zero).sqrt()
+        dot = sum(((a*b).sum() for a, b in zip(reward, terminal, strict=True)
+                   if a is not None and b is not None), zero)
+        weighted = self.actor_bootstrap_beta*bn
+        return dict(actor_reward_gradnorm=rn.detach(), actor_bootstrap_gradnorm=bn.detach(),
+                    actor_weighted_bootstrap_gradnorm=weighted.detach(),
+                    actor_bootstrap_reward_ratio=(weighted/rn.clamp_min(1e-20)).detach(),
+                    actor_raw_bootstrap_reward_ratio=(bn/rn.clamp_min(1e-20)).detach(),
+                    actor_grad_cosine=(dot/(rn*bn).clamp_min(1e-20)).detach())
 
     @torch.no_grad()
     def critic_targets(self, features, reward, done):
@@ -206,7 +233,7 @@ class OnlineLearner(Learner):
             result.append(last)
         return torch.stack(result[::-1])
 
-    def update(self, replay, snapshots, timing, *, actor=True, gradient_audit=False):
+    def update(self, replay, snapshots, timing, *, actor=True, gradient_audit=False, fixed_actor_audit=None):
         p = self.config
         for _ in range(p.wm_batches):
             with timing.phase('wm_update'):
@@ -231,6 +258,8 @@ class OnlineLearner(Learner):
         self.critic.requires_grad_(False)
         metrics = {}
         try:
+            if fixed_actor_audit is not None:
+                metrics.update(fixed_actor_audit(self))
             with timing.phase('actor_bptt'), torch.set_grad_enabled(actor):
                 end = reference_end_tick(snapshots.provider, ticket.clip)
                 loss, x, r, d, immediate, bootstrap = self.simulation(start, history, ticket, end)
@@ -241,21 +270,17 @@ class OnlineLearner(Learner):
                 pn = loss.new_zeros(())
                 if actor:
                     if gradient_audit:
-                        parameters = tuple(self.pi.parameters())
-                        rg = torch.autograd.grad(-immediate.mean(), parameters, retain_graph=True, allow_unused=True)
-                        bg = torch.autograd.grad(-bootstrap.mean(), parameters, retain_graph=True, allow_unused=True)
-                        zero = loss.new_zeros(())
-                        rn = sum((v.square().sum() for v in rg if v is not None), zero).sqrt()
-                        bn = sum((v.square().sum() for v in bg if v is not None), zero).sqrt()
-                        dot = sum(((u*v).sum() for u, v in zip(rg, bg, strict=True)
-                                   if u is not None and v is not None), zero)
-                        metrics.update(actor_reward_gradnorm=rn.detach(), actor_bootstrap_gradnorm=bn.detach(),
-                                       actor_grad_cosine=(dot/(rn*bn).clamp_min(1e-20)).detach())
+                        metrics.update(self.actor_gradient_metrics(immediate, bootstrap))
+                        before = [p.detach().clone() for p in self.pi.parameters()]
                     self.optimizers['pi'].zero_grad(set_to_none=True)
                     loss.backward()
                     pn = torch.nn.utils.clip_grad_norm_(self.pi.parameters(), 1., error_if_nonfinite=True)
                     torch.nn.utils.clip_grad_value_(self.pi.parameters(), .1)
                     self.optimizers['pi'].step()
+                    if gradient_audit:
+                        metrics['actor_update_norm'] = sum(
+                            (p.detach()-q).square().sum() for p, q in zip(self.pi.parameters(), before, strict=True)
+                        ).sqrt()
         finally:
             self.wm.requires_grad_(True)
             self.critic.requires_grad_(True)
@@ -276,7 +301,8 @@ class OnlineLearner(Learner):
                     critic_grad.append(vn)
         return dict(wm_loss=w.detach()/p.wm_window, pi_loss=loss.detach(), v_loss=torch.stack(critic_loss).mean(),
                     wm_gradnorm=wn, pi_gradnorm=pn, critic_gradnorm=torch.stack(critic_grad).mean(),
-                    imag_rew=r.detach().mean(), critic_target=y.mean(), actor_bootstrap=bootstrap.detach().mean(),
+                    imag_rew=r.detach().mean(), actor_imagined_return=immediate.detach().mean(),
+                    critic_target=y.mean(), actor_bootstrap=bootstrap.detach().mean(),
                     online_sample_ratio=ticket.online.float().mean()) | metrics
 
 
@@ -489,6 +515,16 @@ def restore_models(learner, saved):
     for key in ('pi', 'wm', 'critic'):
         getattr(learner, key).load_state_dict(saved[key])
         learner.optimizers[key].load_state_dict(saved['optimizer'][key])
+
+
+def restore_training(collector, saved):
+    restore_models(collector.learner, saved)
+    torch.set_rng_state(saved['rng_cpu'])
+    torch.cuda.set_rng_state(saved['rng_cuda'])
+    collector.sim.restore_curriculum(saved['reset_rng'])
+    if 'sampling_state' in saved['progress']:
+        collector.restore_sampling(saved['progress']['sampling_state'])
+    collector.reset(collector.ref.provider.envs)
 
 
 def dependencies():
@@ -762,7 +798,8 @@ def measure(group, cfg, root, cpu, out, *, online, bank=None, steps=320, lifecyc
         torch.cuda.reset_peak_memory_stats()
         while done < steps:
             learner.learning_rate(updates)
-            debt += 1/p.utd
+            # 环境规模改变时允许保留每次更新对应的真实转移数。
+            debt += cfg.get('utd_reference_envs', collector.sim.N)/(p.utd*collector.sim.N)
             count = min(int(debt), steps-done)
             debt -= count
             at, cpu_at = perf_counter(), process_time()
@@ -921,7 +958,8 @@ TRAIN_COLUMNS = (
 def train(args, *, cfg=None, directory=None, setup=None, release=check_release, describe=effective_config,
           schema='m6.0', evaluation='m60_evaluation', metadata=None, extra_columns=(), fixed_diagnostic=None,
           adaptation_check=None, joint_wm_guard=True, extra_short_eval=(100,), initial_aliases=(),
-          update_fault=None):
+          update_fault=None, initialize=None, gradient_audit_at=None, fixed_actor_audit=None,
+          on_phase=None, on_assessment=None):
     if cfg is None:
         cfg = config_for(args.group, envs=args.num_envs, adaptation=args.adaptation, joint=args.joint)
     release(args.out)
@@ -964,16 +1002,17 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                 raise ValueError('恢复预算早于已完成的联合轮次')
             if progress.get('adaptation_accepted') is False:
                 raise RuntimeError('适应阶段误差未通过验收，请先查看保存的 WM 诊断')
-            restore_models(learner, saved)
-            torch.set_rng_state(saved['rng_cpu'])
-            torch.cuda.set_rng_state(saved['rng_cuda'])
-            collector.sim.restore_curriculum(saved['reset_rng'])
-            if 'sampling_state' in progress:
-                collector.restore_sampling(progress['sampling_state'])
-            collector.reset(collector.ref.provider.envs)
+            restore_training(collector, saved)
             del saved
             print('已恢复权重、Normalizer、Adam 和轮次，重新建立 Episode、Replay 和 Snapshot。', flush=True)
         else:
+            if initialize is not None:
+                saved = initialize()
+                restore_training(collector, saved)
+                progress.update(adapt=saved['progress']['adapt'], debt=saved['progress']['debt'],
+                                transitions=saved['progress']['transitions'],
+                                adaptation_accepted=True)
+                del saved
             if metadata is None:
                 worktree_dirty = os.getenv('M60_WORKTREE_DIRTY')
                 provenance = dict(git_commit=os.getenv('M60_SOURCE_COMMIT') or None,
@@ -984,19 +1023,32 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                 provenance = metadata(directory, effective, collector)
             write_json(directory/'config.json', effective | provenance | dict(
                 dependencies=dependencies(), init_s=init, physics_warmup_s=warm))
-        print(json.dumps(effective, ensure_ascii=False), flush=True)
+        console = effective if on_phase is None else {k: v for k, v in effective.items() if not k.endswith('_contract')}
+        print(json.dumps(console, ensure_ascii=False), flush=True)
         frozen = {key: value._version for key, value in learner.pi.state_dict().items()}
         at = perf_counter()-progress['time_s']
 
-        def record_time(operation, clock):
+        def record_time(operation, elapsed, *, joint_iteration=None):
             if fixed_diagnostic is None:
                 return
-            elapsed = perf_counter()-clock
             with (directory/'timing.csv').open('a', newline='') as stream:
                 writer = csv.writer(stream)
                 if stream.tell() == 0:
                     writer.writerow(('adaptation_iteration', 'joint_iteration', 'operation', 'seconds'))
-                writer.writerow((progress['adapt'], progress['joint'], operation, elapsed))
+                joint = progress['joint'] if joint_iteration is None else joint_iteration
+                writer.writerow((progress['adapt'], joint, operation, elapsed))
+
+        fixed_audit_time = 0.
+
+        def audit_after_wm(model):
+            nonlocal fixed_audit_time
+            began = perf_counter()
+            with timing.phase('fixed_actor_diagnostic'):
+                values = fixed_actor_audit(model)
+            elapsed = perf_counter()-began
+            fixed_audit_time += elapsed
+            record_time('fixed_actor_diagnostic', elapsed, joint_iteration=progress['joint']+1)
+            return values
 
         def persist(name=None):
             progress['time_s'] = perf_counter()-at
@@ -1011,14 +1063,14 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
             save_checkpoint(last, payload)
             if name:
                 link_checkpoint(last, ckpt_dir/name)
-            record_time('checkpoint', write_start)
+            record_time('checkpoint', perf_counter()-write_start)
 
         def diagnose():
             clock = perf_counter()
             if fixed_diagnostic is None:
                 return prediction_metrics(collector)
             value = fixed_diagnostic(args.out, learner.wm, collector.task)
-            record_time('fixed_wm_diagnostic', clock)
+            record_time('fixed_wm_diagnostic', perf_counter()-clock)
             return value
 
         def assess(iteration, *, end=False):
@@ -1027,9 +1079,12 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                        '--reference-root', str(args.reference_root)]
             clock = perf_counter()
             subprocess.run(command+(['--last'] if end else []), check=True)
-            record_time('periodic_evaluation', clock)
+            record_time('periodic_evaluation', perf_counter()-clock)
             data = json.loads((directory/'evaluation.json').read_text())
-            return data['cycles'].get(str(iteration), {})
+            result = data['cycles'].get(str(iteration), {})
+            if on_assessment is not None and on_assessment(collector, iteration, result):
+                persist()
+            return result
 
         def short_boundary(iteration):
             return (iteration % cfg['short_evaluation_every'] == 0 or iteration == joint_budget or
@@ -1039,12 +1094,15 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
             persist('initial.pt')
             for alias in initial_aliases:
                 link_checkpoint(ckpt_dir/'initial.pt', ckpt_dir/f'{alias}.pt')
+        prefill_at = perf_counter()
         for k in range(collector.pars.warmup_steps):
             if STOP:
                 persist()
                 return PROGRESS_EXIT
             collector.step(actor=False, audit=k in (0, collector.pars.warmup_steps-1))
             progress['transitions'] += collector.sim.N
+        if fixed_actor_audit is not None:
+            record_time('replay_prefill', perf_counter()-prefill_at)
         if not args.resume or 'initial_prediction' not in progress:
             progress['initial_prediction'] = diagnose()
         adapt_budget, joint_budget = cfg['adaptation_iterations'], cfg['joint_iterations']
@@ -1062,17 +1120,19 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                 stream.writeheader()
             collect_time, total_time, collected, logged_updates = 0., 0., 0, 0
             started = perf_counter()
-            while progress['joint'] < joint_budget:
+            while progress['adapt'] < adapt_budget or progress['joint'] < joint_budget:
                 if STOP:
                     persist()
                     return PROGRESS_EXIT
                 actor = progress['adapt'] >= adapt_budget
+                if on_phase is not None:
+                    on_phase(collector, progress['joint'], actor)
                 stage = 'joint' if actor else 'adaptation'
                 key = 'joint' if actor else 'adapt'
                 index = progress[key]+1
                 update = progress['adapt']+progress['joint']
                 learner.learning_rate(update)
-                progress['debt'] += 1/collector.pars.utd
+                progress['debt'] += cfg.get('utd_reference_envs', collector.sim.N)/(collector.pars.utd*collector.sim.N)
                 steps = int(progress['debt'])
                 progress['debt'] -= steps
                 time_sample = bool(extra_columns) and (index == 1 or index % 25 == 0)
@@ -1084,8 +1144,9 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                     torch.cuda.synchronize()
                 collect_time += perf_counter()-clock
                 try:
-                    stats = learner.update(collector.replay, collector.snapshots, timing, actor=actor,
-                                           gradient_audit=actor and index % 250 == 0)
+                    audit = actor and (index in gradient_audit_at if gradient_audit_at is not None else index % 250 == 0)
+                    stats = learner.update(collector.replay, collector.snapshots, timing, actor=actor, gradient_audit=audit,
+                                           fixed_actor_audit=audit_after_wm if audit and fixed_actor_audit is not None else None)
                 except (RuntimeError, FloatingPointError) as exc:
                     if update_fault is not None:
                         update_fault(collector, exc, stage, index)
@@ -1102,6 +1163,9 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                     if any(learner.pi.state_dict()[name]._version != version for name, version in frozen.items()):
                         raise RuntimeError('适应阶段 Actor 或 Normalizer 发生变化')
                 if index == 1 or index % 25 == 0 or milestone or adaptation_end:
+                    if fixed_actor_audit is not None:
+                        record_time('training_window', total_time-fixed_audit_time)
+                        fixed_audit_time = 0.
                     timing_now = telemetry()
                     readings = collector.metrics()
                     snapshot = snapshot_stats(collector)

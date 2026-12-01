@@ -111,6 +111,8 @@ def episode_id(mode, duration, short_end, category, requested, offset, stride, c
 
 
 class CommandClock:
+    change_count = len(CHANGES)
+
     def __init__(self, generator, cfg):
         self.g, self.cfg = generator, cfg
         ids = generator.envs
@@ -121,9 +123,9 @@ class CommandClock:
         self.version = self.due.clone()
         self.change = torch.zeros_like(ids)
         self.limit = torch.zeros_like(ids)
-        self.counts = ids.new_zeros((4, len(CHANGES)))
+        self.counts = ids.new_zeros((4, self.change_count))
         self.direction = ids.new_zeros(9)
-        self.delays = ids.new_zeros((len(CHANGES), generator.future+generator.protect+generator.refill+1))
+        self.delays = ids.new_zeros((self.change_count, generator.future+generator.protect+generator.refill+1))
         self.tail = round(cfg['command_tail_s']/DT)
 
     def reset(self, ids, end, mode):
@@ -151,9 +153,13 @@ class CommandClock:
         return ids[running & ~still_waiting & (self.due >= 0) & (self.due <= tick) & (tick <= self.limit)]
 
     def request(self, ids):
+        old = self.g.request[ids]
+        commands, kind = changed_parameters(old, self.what, self.cfg['command_min_delta'])
+        self.enqueue(ids, commands, kind)
+
+    def enqueue(self, ids, commands, kind):
         g = self.g
         old = g.request[ids]
-        commands, kind = changed_parameters(old, self.what, self.cfg['command_min_delta'])
         ones = torch.ones_like(kind)
         self.counts[0].scatter_add_(0, kind, ones)
         direction = (commands[:, :2]-old[:, :2]).sign().long()+1
@@ -194,9 +200,9 @@ class CommandClock:
 
 
 class DynamicReference(OnlineReference):
-    def __init__(self, *args, cfg, timing, kinds, **kwargs):
+    def __init__(self, *args, cfg, timing, kinds, clock_type=CommandClock, **kwargs):
         super().__init__(*args, **kwargs)
-        self.clock = CommandClock(self.generator, cfg)
+        self.clock = clock_type(self.generator, cfg)
         self.timing, self.kinds = timing, kinds
 
     @torch.no_grad()

@@ -1,0 +1,31 @@
+{
+  "num_envs": 512,
+  "utd_reference_envs": 256,
+  "adaptation_iterations": 300,
+  "joint_iterations": 6000,
+  "checkpoint_every": 100,
+  "short_evaluation_every": 250,
+  "long_evaluation_every": 500,
+  "stage_boundaries": [1000, 3000],
+  "reset_probabilities": [
+    [0.50, 0.20, 0.15, 0.15, 0.00],
+    [0.50, 0.20, 0.15, 0.15, 0.00],
+    [0.30, 0.25, 0.25, 0.20, 0.00],
+    [0.25, 0.15, 0.15, 0.15, 0.30]
+  ],
+  "fixed_long_probability": [0.0, 0.15, 0.60, 0.60],
+  "command_range": {
+    "forward_length": [0.14, 0.20],
+    "backward_length": [-0.14, -0.08],
+    "frequency": [0.8333333333333334, 1.1111111111111112],
+    "turning_frequency": [0.92, 1.1111111111111112],
+    "spin_frequency": [1.05, 1.1111111111111112],
+    "yaw_magnitude": [0.10, 0.24],
+    "turning_yaw_max": 0.20
+  },
+  "gentle_backward_length": -0.10,
+  "gentle_yaw_magnitude": 0.16,
+  "yaw_per_step_rad": 0.25,
+  "fixed_duration_s": [12, 25],
+  "dynamic_duration_s": [20, 30]
+}
