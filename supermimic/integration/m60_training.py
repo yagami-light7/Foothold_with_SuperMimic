@@ -127,7 +127,10 @@ class OnlineLearner(Learner):
         for _ in range(100):
             s, h, (rows, envs, history_rows) = replay.sample_starts(2*goal_count, self.hist, return_indices=True)
             ends = snapshots.provider.bank.final_tick(snapshots.keys[rows, envs, 2])
-            chosen = (s['f']+self.horizon <= ends).nonzero(as_tuple=True)[0][:goal_count-have]
+            allowed = s['f']+self.horizon <= ends
+            if hasattr(replay, 'imagination_allowed'):
+                allowed &= replay.imagination_allowed[rows, envs]
+            chosen = allowed.nonzero(as_tuple=True)[0][:goal_count-have]
             if len(chosen):
                 replay_episodes = snapshots.keys[history_rows[chosen], envs[chosen, None], 1]
                 episode = snapshots.keys[rows[chosen], envs[chosen], 1]
@@ -245,6 +248,9 @@ class OnlineLearner(Learner):
                     keys = snapshots.keys[index]
                     torch._assert_async(((keys[..., 1] == keys[:, :1, 1]) | (window['mask'] == 0)).all(),
                                         'WM 有效窗跨越在线 Episode')
+                    if replay._has_gaps:
+                        torch._assert_async(((replay.data['ep_step'][index] >= 0) | (window['mask'] == 0)).all(),
+                                            '无效转移进入 WM 训练窗')
                     self.sample_audit('wm', keys[..., 2], window['mask'], index=index)
                 w = self.world_loss(window)
                 self.optimizers['wm'].zero_grad(set_to_none=True)
@@ -329,6 +335,10 @@ def make_bank(source, motion, cpu, commands, lengths, *, initial=None):
 
 
 class Collector:
+    isolate_reference = False
+    isolate_physics = False
+    collection_stop = None
+
     def __init__(self, sim, runtime, original, learner, pars, timing, fault, *, solver_torque=False):
         self.sim, self.ref, self.original = sim, runtime, original
         self.task, self.learner, self.timing, self.fault = runtime.task, learner, timing, fault
@@ -342,6 +352,10 @@ class Collector:
         self.totals = torch.zeros(10, dtype=torch.float64, device=devices)
         self.audits = torch.zeros(3, device=devices)
         self.steps = 0
+        self.valid_total = 0
+        self.last_valid_count = sim.N
+        if self.isolate_reference:
+            self.replay.imagination_allowed = torch.ones_like(self.replay.data['done'])
         self.episode_lengths = torch.zeros(2, dtype=torch.float64, device=devices)
         self.torque_probe = None
         if solver_torque:
@@ -379,15 +393,23 @@ class Collector:
             raw = self.learner.pi(self.history, goal, action_noise=self.pars.action_noise)
             pd = sim.pd_target(raw)
         with t.phase('newton_physics'):
+            physical_bad = ticket.envs[:0]
             try:
-                after, valid = checked_physics(sim, before, pd)
+                options = {'isolate_recoverable': True} if self.isolate_physics else {}
+                after, valid = checked_physics(sim, before, pd, **options)
             except FloatingPointError as exc:
-                self.save_fault(before, sim.state(), raw, pd, ticket, str(exc))
+                self.save_fault(before, sim.state(), raw, pd, ticket, str(exc), phase='physics')
                 raise
         if valid is not None and not bool(valid.all()):
-            self.save_fault(before, after, raw, pd, ticket, '物理守卫拒绝转移',
-                            invalid=(~valid).nonzero().flatten().tolist())
-            raise FloatingPointError('M6.0 物理转移无效，已在 Replay 写入前拦截')
+            physical_bad = (~valid).nonzero().flatten()
+            if not self.isolate_physics:
+                self.save_fault(before, after, raw, pd, ticket, '物理守卫拒绝转移',
+                                invalid=physical_bad.tolist(), phase='physics')
+                raise FloatingPointError('M6.0 物理转移无效，已在 Replay 写入前拦截')
+            self.record_isolated_physics(before, after, raw, pd, ticket, physical_bad)
+            # 占位状态仅供批量张量运算，失效行从采集、回放及归一化中剔除。
+            after = tuple(torch.where(valid.view(-1, *([1]*(x.ndim-1))), x, old)
+                          for x,old in zip(after,before,strict=True))
         with t.phase('reward'):
             context, fields = sim.action_context(pd, previous)
             saved = flatten_state(after)
@@ -398,11 +420,13 @@ class Collector:
             manual = (ticket.envs == 0) & force_reset
             end, timeout, reset = episode_flags(f+1, self.ref.lengths[ticket.clip],
                                                self.ref.finite[ticket.clip], fall, manual)
+            reset[physical_bad] = True
+            fall[physical_bad] = False
+            end[physical_bad] = False
+            timeout[physical_bad] = False
         with t.phase('snapshot_publish'):
             row = self.replay.ptr
             self.snapshots.add(ticket)
-            self.replay.add(dict(s=flatten_state(before), s1=saved, f=f, ep_step=f, xi=xi, a=raw,
-                                 a_prev=previous, r=reward, term=fall, done=reset, timeout=timeout, **fields))
         if audit:
             with t.phase('independent_replay_audit'):
                 restored = self.snapshots.load(torch.full_like(f, row), ticket.envs)
@@ -413,27 +437,54 @@ class Collector:
                 err = torch.stack(((a-goal).abs().max(), (b-reward).abs().max(), (c-d).abs().max()))
                 torch._assert_async((err <= 2e-6).all(), '同状态在线与 Replay 参考不一致')
                 self.audits = torch.maximum(self.audits, err)
+        usable = None
+        self.last_valid_count = sim.N
+        if self.isolate_reference:
+            # 先冻结合法历史节点，再补下一窗口。被拒绝的转移在提交前标成不可采样。
+            with t.phase('reference_generation'):
+                failed = self.ref.advance(~reset)
+            if len(physical_bad):
+                # 两组环境互斥，物理拒绝行不会推进到下一参考窗。
+                failed = torch.cat((failed, physical_bad))
+            self.replay.imagination_allowed[row].fill_(True)
+            if len(failed):
+                usable = torch.ones_like(reset)
+                usable[failed] = False
+                self.last_valid_count -= len(failed)
+                reset |= ~usable
+                recent = (row-torch.arange(self.pars.horizon, device=f.device)) % self.pars.buffer_steps
+                same = self.snapshots.keys[recent[:, None], failed, 1] == ticket.episode[failed]
+                self.replay.imagination_allowed[recent[:, None], failed] &= ~same
+                self.replay.imagination_allowed[row, failed] = False
+        mask = {} if usable is None else {'valid': usable}
+        self.replay.add(dict(s=flatten_state(before), s1=saved, f=f, ep_step=f, xi=xi, a=raw,
+                             a_prev=previous, r=reward, term=fall, done=reset, timeout=timeout, **fields, **mask))
+        self.valid_total += self.last_valid_count
         with t.phase('normalizer_stats'):
+            take = (lambda x: x) if usable is None else (lambda x: x[usable])
             wm = self.learner.wm
-            wm.in_norm.update(wm.inputs(before, fields['a_exec'], normalize_xi(xi)))
-            wm.out_norm.update(wm.targets(before, af))
-            self.record_transition(ticket, f, end, fall, terms, timeout=timeout)
+            if self.last_valid_count:
+                wm.in_norm.update(wm.inputs(tuple(map(take, before)), take(fields['a_exec']), normalize_xi(take(xi))))
+                wm.out_norm.update(wm.targets(tuple(map(take, before)), tuple(map(take, af))))
+            self.record_transition(ticket, f, end, fall, terms, timeout=timeout, **mask)
             if self.torque_probe is None:
                 torque = (task.kp*(pd-after[4])-task.kd*after[5]).abs() >= task.effort
             else:
                 probe = self.torque_probe
                 torque = probe.torque[:, probe.dofs].abs() >= .98*task.effort
             dq = torch.maximum(task.kin.q_lo-after[4], after[4]-task.kin.q_hi)
-            self.totals += torch.stack((fall.sum(), end.sum(), timeout.sum(), reward.sum(),
+            self.totals += torch.stack((take(fall).sum(), take(end).sum(), take(timeout).sum(), take(reward).sum(),
                                        task.target_clip_mask(raw).float().mean(), torque.float().mean(),
-                                       (dq > 1e-5).any(-1).float().mean(), ticket.online.sum(),
-                                       terms['foot_rmse'].square().sum(), terms['root_position_error'].square().sum()))
-            self.episode_lengths += torch.stack((((f+1)*reset).sum(), reset.sum()))
+                                       (dq > 1e-5).any(-1).float().mean(), take(ticket.online).sum(),
+                                       take(terms['foot_rmse']).square().sum(),
+                                       take(terms['root_position_error']).square().sum()))
+            self.episode_lengths += torch.stack((take((f+1)*reset).sum(), take(reset).sum()))
         sim.ep_step, sim.f, sim.a_prev = f+1, f+1, raw.clone()
         ids = ticket.envs[reset]
         try:
-            with t.phase('reference_generation'):
-                self.ref.advance(~reset)
+            if not self.isolate_reference:
+                with t.phase('reference_generation'):
+                    self.ref.advance(~reset)
             if len(ids):
                 with t.phase('reset_refill'):
                     self.reset(ids)
@@ -443,16 +494,17 @@ class Collector:
         self.steps += 1
         return self.replay
 
-    def save_fault(self, before, after, action, target, ticket, reason, **details):
+    def save_fault(self, before, after, action, target, ticket, reason, *, rows=None, **details):
         if self.fault is not None:
             arrays = dict(state=flatten_state(before), next=flatten_state(after), pd=target, action=action,
                           clip=ticket.clip, frame=ticket.first, episode=ticket.episode, version=ticket.versions)
             save_archive(self.fault, dict(step=self.steps, reason=reason, **details),
-                         {key: x.detach().cpu().numpy() for key, x in arrays.items() if x is not None})
+                         {key: (x if rows is None else x[rows]).detach().cpu().numpy()
+                          for key, x in arrays.items() if x is not None})
 
     def metrics(self):
         falls, ends, manual, total_reward, clamp, torque, over, online, fsum, rsum = self.totals.tolist()
-        n = self.sim.N*self.steps
+        n = self.valid_total
         lengths = self.episode_lengths.tolist()
         return dict(valid_transitions=n, online_transitions=int(online), reset_counts=self.sim.reset_counts.tolist(),
                     perturbed_resets=self.sim.perturbed_counts.tolist(), transition_counts=self.counts.tolist(),
@@ -581,6 +633,8 @@ def prediction_metrics(collector):
         rows = replay._row(age[:, None]+torch.arange(width, device=device))
         keys = snapshots.keys[rows, env[:, None]]
         keep = (keys[:, :, 1] == keys[:, :1, 1]).all(1)
+        if replay._has_gaps:
+            keep &= (replay.data['ep_step'][rows, env[:, None]] >= 0).all(1)
         if not bool(keep.any()):
             raise RuntimeError('WM 诊断没有完整的 16 步真实窗口')
         rows, env = rows[keep], env[keep]
@@ -1096,11 +1150,19 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                 link_checkpoint(ckpt_dir/'initial.pt', ckpt_dir/f'{alias}.pt')
         prefill_at = perf_counter()
         for k in range(collector.pars.warmup_steps):
-            if STOP:
+            if STOP or collector.collection_stop:
+                if collector.collection_stop:
+                    progress['stop_reason'] = collector.collection_stop
+                    print(collector.collection_stop, flush=True)
                 persist()
                 return PROGRESS_EXIT
             collector.step(actor=False, audit=k in (0, collector.pars.warmup_steps-1))
-            progress['transitions'] += collector.sim.N
+            progress['transitions'] += collector.last_valid_count
+            if collector.collection_stop:
+                progress['stop_reason'] = collector.collection_stop
+                print(collector.collection_stop, flush=True)
+                persist()
+                return PROGRESS_EXIT
         if fixed_actor_audit is not None:
             record_time('replay_prefill', perf_counter()-prefill_at)
         if not args.resume or 'initial_prediction' not in progress:
@@ -1138,8 +1200,19 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                 time_sample = bool(extra_columns) and (index == 1 or index % 25 == 0)
                 timing.on = time_sample
                 clock = perf_counter()
+                usable = 0
                 for k in range(steps):
                     collector.step(actor=actor, audit=k == 0 and index % 250 == 0)
+                    usable += collector.last_valid_count
+                    if collector.collection_stop:
+                        progress.update(stop_reason=collector.collection_stop,
+                                        transitions=progress['transitions']+usable)
+                        print(collector.collection_stop, flush=True)
+                        persist()
+                        return PROGRESS_EXIT
+                if collector.isolate_reference:
+                    # 被隔离的行不占有效采样预算，余量延续到后续更新。
+                    progress['debt'] += steps-usable/collector.sim.N
                 if update % 25 == 0:
                     torch.cuda.synchronize()
                 collect_time += perf_counter()-clock
@@ -1152,9 +1225,9 @@ def train(args, *, cfg=None, directory=None, setup=None, release=check_release, 
                         update_fault(collector, exc, stage, index)
                     raise
                 timing.on = False
-                progress['transitions'] += collector.sim.N*steps
+                progress['transitions'] += usable
                 progress[key] = index
-                collected += collector.sim.N*steps
+                collected += usable
                 logged_updates += 1
                 total_time += perf_counter()-clock
                 milestone = index % cfg['checkpoint_every'] == 0 or (actor and (index == 100 or short_boundary(index)))

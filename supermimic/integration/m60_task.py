@@ -237,7 +237,7 @@ class OnlineReference:
             g.finite[envs] = self.finite[clips]
             command = self.commands[clips] if commands is None else commands
             g.reset(envs, pack_initial(g, nominal, g.envs[:len(envs)], mat_to_quat), command)
-            self.check_window(envs)
+            return self.check_window(envs)
 
     def check_window(self, envs):
         g = self.generator

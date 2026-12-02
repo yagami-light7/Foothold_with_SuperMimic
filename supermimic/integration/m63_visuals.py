@@ -18,7 +18,7 @@ from .m53_metrics import ARMS
 from .m63_evaluation import HOLDOUT_SEEDS
 
 
-def heatmaps(final):
+def heatmaps(final, *, policy_label='M6.3'):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib import pyplot as plt
@@ -28,6 +28,8 @@ def heatmaps(final):
         rows = list(csv.DictReader(stream))
     groups = (('forward', 'A1750', 1), ('forward', 'M63', 1), ('turning', 'M63', -1), ('turning', 'M63', 1),
               ('spin', 'M63', -1), ('spin', 'M63', 1), ('backward', 'M63', 1))
+    modes = {r['suite'] for r in rows}
+    groups = [item for item in groups if item[0] in modes]
     with TemporaryDirectory(dir=final) as folder, PdfPages(f'{folder}/heatmaps.pdf') as figures:
         for field, scale, name in (('foot_rmse_m', 1000, 'Foot RMSE (mm)'), ('complete', 100, 'Task completion (%)')):
             matrices = []
@@ -46,11 +48,13 @@ def heatmaps(final):
             fig.suptitle(name)
             for ax, value, (mode, model, sign) in zip(axes.flat, matrices, groups):
                 im = ax.imshow(value, origin='lower', vmin=0, vmax=maximum)
-                ax.set(title=f'{mode} {model}'+(f' ({sign:+})' if mode in ('spin', 'turning') else ''),
+                label = policy_label if model == 'M63' else model
+                ax.set(title=f'{mode} {label}'+(f' ({sign:+})' if mode in ('spin', 'turning') else ''),
                        xlabel='Yaw span' if mode == 'spin' else 'Command amplitude',
                        ylabel='Frequency', xticks=[0, 1, 2], yticks=[0, 1, 2],
                        xticklabels=('low', 'mid', 'high'), yticklabels=('low', 'mid', 'high'))
-            axes.flat[-1].set_axis_off()
+            for ax in axes.flat[len(groups):]:
+                ax.set_axis_off()
             fig.colorbar(im, ax=list(axes.flat), shrink=.8)
             figures.savefig(fig)
             plt.close(fig)
@@ -63,6 +67,8 @@ def render_final(final, root, *, preview_s=None):
     if not archive.is_file():
         raise RuntimeError('先完成 M6.3 独立复评')
     info, data = load_archive(archive)
+    milestone = info.get('milestone', 'M6.3')
+    reference_label = info.get('reference_label', 'M3.13-R2')
     seed = HOLDOUT_SEEDS[0][0]
     with (final/'trials.csv').open() as stream:
         rows = {r['case']: r for r in csv.DictReader(stream) if r['group'] == 'M63' and int(r['seed']) == seed}
@@ -70,6 +76,7 @@ def render_final(final, root, *, preview_s=None):
         steps = [r for r in csv.DictReader(stream) if r['group'] == 'M63' and int(r['seed']) == seed]
     names = dict(forward='F2', turning='turning_30s_1', spin='spin_30s_1',
                  backward='backward_30s_1', dynamic='dynamic_0')
+    names = info.get('examples', names)
 
     def panels(panel_names, *_):
         mode = panel_names[0]
@@ -100,12 +107,12 @@ def render_final(final, root, *, preview_s=None):
             for pose in (actual, reference):
                 pose.update({key: value[:stop] for key, value in pose.items()})
             overlay = {key: value[overlay['touch'] <= preview_s] for key, value in overlay.items()}
-        return [reference | overlay | dict(title='M3.13-R2 Reference', row=None),
-                actual | overlay | dict(title=f'M6.3 iteration {info["iteration"]}', row=metrics)]
+        return [reference | overlay | dict(title=f'{reference_label} Reference', row=None),
+                actual | overlay | dict(title=f'{milestone} iteration {info["iteration"]}', row=metrics)]
 
     clip = load_clip(read_manifest()['train'][1], RobotKinematics('cpu'), 'cpu', root, 'train')
     sections = [(label.title(), seed, (label, 'policy'), 132) for label in names if f'{label}_M63_p' in data]
     if not sections:
         raise RuntimeError('复评暂时没有可渲染的轨迹')
     render_video({}, {}, clip, final/'multidirectional.mp4', sections=sections, panels_from=panels,
-                 banner='Roban M6.3', panel_clock=True, follow_reference=True)
+                 banner=f'Roban {milestone}', panel_clock=True, follow_reference=True)

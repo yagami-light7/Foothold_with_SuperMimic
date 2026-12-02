@@ -24,6 +24,8 @@ COLUMNS = ('curriculum_stage', 'curriculum_stage_start', 'curriculum_range_fract
 def describe(group, cfg, ck, pars):
     values = effective_config(group, cfg, ck, pars)
     values.pop('command_probability')
+    if cfg.get('generator_revision') == 'F':
+        values['reference_provider'] = 'M3.14.1-F'
     return values | dict(
         transitions_per_update=cfg['utd_reference_envs']/pars.utd,
         effective_vector_utd=pars.utd*cfg['num_envs']/cfg['utd_reference_envs'],
@@ -44,15 +46,19 @@ def draw_commands(mode, rng, cfg, fraction, signs=None):
     t0, t1 = bounds['turning_frequency']
     s0, s1 = bounds['spin_frequency']
     l0, l1 = bounds['forward_length']
-    b0, b1 = bounds['backward_length']
     w0, w1 = bounds['yaw_magnitude']
-    base_b = max(b0, cfg['gentle_backward_length'])
     base_w = min(w1, cfg['gentle_yaw_magnitude'])
     f = torch.where(mode == 2, s0+(s1-s0)*u[:, 1], f0+(f1-f0)*u[:, 1])
     f = torch.where(mode == 1, t0+(t1-t0)*u[:, 1], f)
-    backward = base_b+fraction*(b0-base_b)
-    backward = backward+(b1-backward)*u[:, 0]
-    length = torch.where(mode == 3, backward, l0+(l1-l0)*u[:, 0])
+    length = l0+(l1-l0)*u[:, 0]
+    if 'backward_length' in bounds:
+        b0, b1 = bounds['backward_length']
+        base_b = max(b0, cfg['gentle_backward_length'])
+        backward = base_b+fraction*(b0-base_b)
+        backward = backward+(b1-backward)*u[:, 0]
+        length = torch.where(mode == 3, backward, length)
+    else:
+        torch._assert_async((mode < 3).all(), '当前训练范围不允许后退步态')
     high = torch.where(mode == 1, f.new_tensor(bounds['turning_yaw_max']), f.new_tensor(w1))
     yaw_cap = torch.minimum(cfg['yaw_per_step_rad']/((50./f).ceil()*DT), high)
     gentle = yaw_cap.clamp_max(base_w)
@@ -70,9 +76,11 @@ class DirectionClock(CommandClock):
         source = mode_of(old)
         draw = torch.rand(len(ids), generator=self.what, device=ids.device)
         # 转弯保留一部分左右反向切换，其他情况均改变运动模式。
-        flip = (source == 1) & (draw < .25)
-        shift = torch.randint(1, 4, ids.shape, generator=self.what, device=ids.device)
-        mode = torch.where(flip, source, (source+shift).remainder(4))
+        count = self.cfg.get('active_mode_count', 4)
+        reversible = (source != 0) if count == 3 else (source == 1)
+        flip = reversible & (draw < .25)
+        shift = torch.randint(1, count, ids.shape, generator=self.what, device=ids.device)
+        mode = torch.where(flip, source, (source+shift).remainder(count))
         negative = torch.rand(len(ids), generator=self.what, device=ids.device) < .5
         signs = torch.where(flip, -old[:, 2].sign(), torch.where(negative, -1., 1.))
         commands = draw_commands(mode, self.what, self.cfg, 1., signs)
@@ -88,7 +96,9 @@ class DirectionCollector(Collector):
         self.history_stages = []
         self.recorder = torch.Generator(device=sim.device).manual_seed(cfg['seed']+cfg['duration_seed_offset'])
         self.clip_modes, self.clip_stages, self.stride, self.short_count = layout
+        self.short_min_tick = cfg.get('short_min_tick', MIN_END)
         self.probabilities = runtime.commands.new_tensor(cfg['reset_probabilities']).cumsum(dim=-1)
+        self.probabilities[:, -1] = 1.
         self.counts_by_stage = {k: self.clip_modes.new_zeros(4, 5) for k in ('reset', 'fall', *SOURCES)}
         self.active_counts = {k: self.clip_modes.new_zeros(4, 4) for k in SOURCES}
         self.replay_modes = self.clip_modes.new_zeros(pars.buffer_steps, sim.N)
@@ -127,20 +137,26 @@ class DirectionCollector(Collector):
         return True
 
     @torch.no_grad()
-    def reset(self, ids, *, dynamic_forward=False):
-        draw = torch.rand((len(ids), 5), generator=self.recorder, device=ids.device, dtype=torch.float64)
-        kind = (draw[:, :1] >= self.probabilities[self.stage]).sum(1).clamp_max(4)
-        dynamic = kind == 4
-        initial_kind = torch.where(dynamic, (4*draw[:, 1]).long(), kind)
-        if dynamic_forward:
-            kind = torch.full_like(kind, 4)
-            dynamic = kind == 4
-            initial_kind = torch.zeros_like(kind)
+    def reset_commands(self, ids, kind, initial_kind, draw):
         cmd = draw_commands(initial_kind, self.recorder, self.cfg, self.fraction)
         anchor = (3*draw[:, 2]).long()
         anchored = (kind == 0) & (draw[:, 1] < .20)
         cmd = torch.where(anchored[:, None], cmd.new_tensor(ANCHORS)[anchor], cmd)
         initial = torch.where(anchored, anchor, 0)
+        return cmd, initial
+
+    @torch.no_grad()
+    def reset(self, ids, *, dynamic_forward=False):
+        draw = torch.rand((len(ids), 5), generator=self.recorder, device=ids.device, dtype=torch.float64)
+        kind = (draw[:, :1] >= self.probabilities[self.stage]).sum(1).clamp_max(4)
+        dynamic = kind == 4
+        active_modes = self.cfg.get('active_mode_count', 4)
+        initial_kind = torch.where(dynamic, (active_modes*draw[:, 1]).long(), kind)
+        if dynamic_forward:
+            kind = torch.full_like(kind, 4)
+            dynamic = kind == 4
+            initial_kind = torch.zeros_like(kind)
+        cmd, initial = self.reset_commands(ids, kind, initial_kind, draw)
         self.anchor_by_env[ids] = initial
         frames = self.sim.motion.clip_start[initial]
         short_end = schedule(cmd[:, 1])[-1]
@@ -150,17 +166,18 @@ class DirectionCollector(Collector):
         hi = torch.where(dynamic, dynamic_hi, fixed_hi)
         due = (draw[:, 4]*(hi-lo+1)).long()+lo
         long = dynamic | (draw[:, 3] < self.cfg['fixed_long_probability'][self.stage])
-        slot = torch.where(long, self.short_count+due-fixed_lo, short_end-MIN_END)
+        slot = torch.where(long, self.short_count+due-fixed_lo, short_end-self.short_min_tick)
         clips = (self.stage*5+kind)*self.stride+slot
         self.sim.reset(ids, frames)
         nominal = self.sim.motion.ref_state(frames)
         with self.timing.phase('multidirectional_reset'):
-            self.ref.reset(ids, clips, nominal, commands=cmd)
+            failed = self.ref.reset(ids, clips, nominal, commands=cmd)
         self.sim.f[ids] = 0
         self.counts_by_stage['reset'][self.stage].scatter_add_(0, kind, torch.ones_like(kind))
+        return failed
 
     @torch.no_grad()
-    def record_transition(self, ticket, f, end, fall, terms, *, timeout=None):
+    def record_transition(self, ticket, f, end, fall, terms, *, timeout=None, valid=None):
         g = self.ref.generator
         slot = f.remainder(g.ring.capacity)
         command = g.ring.frames.data[ACTIVE_FIELD][ticket.envs, slot]
@@ -168,10 +185,10 @@ class DirectionCollector(Collector):
         # 初始准备与末步静止仍归入所在运动任务，动态步使用发布节点的活动指令。
         active = mode_of(torch.where(((kind == 1) | (kind == 2))[:, None], command, g.request[ticket.envs]))
         self.replay_modes[(self.replay.ptr-1) % self.pars.buffer_steps].copy_(active)
-        self.record('transition', ticket.clip, active)
+        self.record('transition', ticket.clip, active, valid)
         index = 5*self.clip_stages[ticket.clip]+self.clip_modes[ticket.clip]
         self.counts_by_stage['fall'].flatten().scatter_add_(0, index, fall.long())
-        self.counts.scatter_add_(0, self.anchor_by_env, torch.ones_like(f))
+        self.counts.scatter_add_(0, self.anchor_by_env, torch.ones_like(f) if valid is None else valid.long())
 
     def record(self, name, clips, active, weights=None):
         # WM 窗的掩码可含空槽。索引先限位，零权重随后不计入分布。
@@ -232,10 +249,12 @@ class DirectionCollector(Collector):
         return values
 
 
-def setup_collector(sim, motion, original, ck, pars, cfg, cpu, timing, fault, solver_torque, *, start_stage=0):
+def setup_collector(sim, motion, original, ck, pars, cfg, cpu, timing, fault, solver_torque, *, start_stage=0,
+                    reference_type=DynamicReference, collector_type=DirectionCollector, generator_class=CountedGenerator,
+                    clock_type=DirectionClock):
     device = motion.q.device
     # 票据编码采样阶段、运动类别与结束 Tick，重置或改令不会重写旧票据。
-    short = torch.arange(MIN_END, MAX_END+1, device=device)
+    short = torch.arange(cfg.get('short_min_tick', MIN_END), cfg.get('short_max_tick', MAX_END)+1, device=device)
     lo = seconds_bounds(cfg['fixed_duration_s'])[0]
     hi = seconds_bounds(cfg['dynamic_duration_s'])[1]
     durations = torch.cat((short, torch.arange(lo, hi+1, device=device)))
@@ -245,11 +264,11 @@ def setup_collector(sim, motion, original, ck, pars, cfg, cpu, timing, fault, so
     finite = (torch.arange(stride, device=device) < len(short)).repeat(size)
     clip_modes = torch.arange(size, device=device).repeat_interleave(stride).remainder(5)
     clip_stages = torch.arange(size, device=device).repeat_interleave(stride)//5
-    gtype = partial(CountedGenerator, graph_slots=cfg['graph_cache_slots'])
-    runtime = DynamicReference(original, motion, cpu, sim.N, device, ANCHORS, bounds, finite,
+    gtype = partial(generator_class, graph_slots=cfg['graph_cache_slots'])
+    runtime = reference_type(original, motion, cpu, sim.N, device, ANCHORS, bounds, finite,
                                generator_type=gtype, kinds=torch.where(clip_modes == 4, 2, 0),
-                               clock_type=DirectionClock, cfg=cfg, timing=timing)
+                               clock_type=clock_type, cfg=cfg, timing=timing)
     learner = OnlineLearner(runtime.task, ck, pars, cfg)
-    return DirectionCollector(sim, runtime, original, learner, pars, timing, fault, cfg=cfg,
+    return collector_type(sim, runtime, original, learner, pars, timing, fault, cfg=cfg,
                               layout=(clip_modes, clip_stages, stride, len(short)), solver_torque=solver_torque,
                               start_stage=start_stage)

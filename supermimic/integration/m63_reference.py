@@ -75,8 +75,8 @@ def reference_cases(cfg):
 
 
 @torch.no_grad()
-def check_batch(cases, motion, cpu, device):
-    g = CountedGenerator(cpu, len(cases), device)
+def check_batch(cases, motion, cpu, device, *, generator_type=CountedGenerator, detailed=False):
+    g = generator_type(cpu, len(cases), device)
     ids = g.envs
     cmd = g.fk.tensor([c.command for c in cases])
     end = ids.new_tensor([c.steps for c in cases])
@@ -173,9 +173,41 @@ def check_batch(cases, motion, cpu, device):
                          planned_yaw_deg=float(np.rad2deg(planned[last, i, 2]-y0)), touches=counts,
                          stance_drift_m=float(delta[i]), **steps))
     switches = [r for env in trace.records for r in env]
+    extra = {}
+    if detailed:
+        from roban_motion.m311_solver import Failure
+        from .m61_task import solver_stats
+
+        for i, (case, row) in enumerate(zip(cases, rows, strict=True)):
+            stop = final[i]+1
+            count = stop if fail_tick[i] != 0 else 0
+            qd = data['qd'][:count, i]
+            height = data['p'][:count, i, 2]
+            ticks = np.flatnonzero(contact_edges[:max(0, count-1), i].any(-1).cpu().numpy())+1
+            periods = np.diff(ticks)*DT
+            planned_run = planned[ticks, i]
+            # 拍间中心弧长用航向变化做弦长修正。
+            angles = np.diff(planned_run[:, 2])
+            lengths = np.linalg.norm(np.diff(planned_run[:, :2], axis=0), axis=-1)
+            moving = kind[:count, i]
+            row.update(failure_name=Failure(fail_code[i]).name if fail_code[i] else '',
+                       effective_hz=float(1/periods.mean()) if len(periods) else None,
+                       effective_length_m=float(np.mean(lengths/np.sinc(angles/(2*np.pi)))) if len(periods) else None,
+                       effective_yaw_rad_s=float(angles.sum()/periods.sum()) if len(periods) else None,
+                       measured_yaw_rad_s=float(np.diff(headings[ticks, i]).sum()/periods.sum()) if len(periods) else None,
+                       swing_fraction=float((~data['contact'][:count, i][np.isin(moving, (1, 2))]).any(-1).float().mean())
+                       if np.isin(moving, (1, 2)).any() else None,
+                       root_height_min_m=float(height.min()) if count else None,
+                       root_height_max_m=float(height.max()) if count else None,
+                       foot_position_error_m=float(data['ep'][:count, i].max()) if count else None,
+                       foot_orientation_error_rad=float(data['er'][:count, i].max()) if count else None,
+                       acceleration_max_rad_s2=float(qd.diff(dim=0).abs().max()/DT) if count>1 else None,
+                       jerk_max_rad_s3=float(qd.diff(n=2, dim=0).abs().max()/DT**2) if count>2 else None)
+        extra = solver_stats(g, sum(final))
+        extra['consumed'] = sum(final)
     return rows, dict(seconds=perf_counter()-began, switches=len(switches),
                       protected_nodes=trace.protected_nodes, protected_swings=trace.protected_swings,
-                      latency=aggregate_latency(switches), switch_types=sorted({r['kind'] for r in switches}))
+                      latency=aggregate_latency(switches), switch_types=sorted({r['kind'] for r in switches}), **extra)
 
 
 def validate(cfg, root, cpu, device):

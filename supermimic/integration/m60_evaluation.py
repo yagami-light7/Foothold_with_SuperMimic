@@ -36,7 +36,7 @@ from .m50_reference import MANIFEST, REFERENCE_ROOT, REPO, read_manifest
 from .m52_online import write_results
 from .m53_metrics import ARMS, UPPER
 from .m53_online import spatial_with_elbows
-from .m60_task import GROUPS, OUTPUT, OnlineReference, clip_parameters, config_for, load_source, solver
+from .m60_task import GROUPS, OUTPUT, FiniteGenerator, OnlineReference, clip_parameters, config_for, load_source, solver
 
 
 SELECTION_SEEDS = (1601, 1602, 1603)
@@ -124,12 +124,13 @@ def cast_audit(records):
 
 
 @torch.no_grad()
-def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None, observe=None, replan=None):
+def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None, observe=None, replan=None,
+            generator_type=FiniteGenerator):
     device = motion.q.device
     ids = torch.arange(len(cases), device=device)
     frames = motion.clip_start[ids.new_tensor([c.initial_clip for c in cases])]
     online = OnlineReference(original, motion, cpu, len(cases), device, [c.command for c in cases],
-                             [c.steps for c in cases], [c.finite for c in cases])
+                             [c.steps for c in cases], [c.finite for c in cases], generator_type=generator_type)
     task, g = online.task, online.generator
     sim.reset(ids, frames)
     online.reset(ids, ids, sim.state())
@@ -170,7 +171,7 @@ def rollout(sim, motion, original, pi, pars, cpu, cases, *, wm=None, observe=Non
         velocity = bv[:, ix]+torch.linalg.cross(fw, offset)
         sample = dict(p=state[0], R=state[1], q=state[4], qd=state[5], foot=sole, foot_R=fr, foot_v=velocity,
                       contact=force[..., 2] >= CONTACT_FORCE_N, force=force[..., 2],
-                      alive=failure == 0, failure=failure, clamp=clipped,
+                      alive=failure == 0, failure=failure, clamp=clipped, previous_action=sim.a_prev,
                       ref_p=ref['root_p'][:, 0], ref_R=ref['root_R'][:, 0], ref_q=ref['q'][:, 0],
                       ref_foot=ref['foot_p'][:, 0], ref_foot_R=ref['foot_R'][:, 0], phase=plan.progress,
                       planned_contact=plan.contacts, target=plan.sole, command=g.request, gait_kind=gait.kind,

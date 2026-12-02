@@ -10,6 +10,8 @@ case "$profile" in
     622) milestone=M6.2.2; out=outputs/m6_2_2; online=online_dynamic ;;
     623) milestone=M6.2.3; out=outputs/m6_2_3; online=a ;;
     63) milestone=M6.3; out=outputs/m6_3; online=online_multidirectional ;;
+    631) milestone=M6.3.1; out=outputs/m6_3_1; online=online_multidirectional ;;
+    64) milestone=M6.4; out=outputs/m6_4; online=online_multidirectional ;;
     *) exit 2 ;;
 esac
 launcher=tools/run_m${profile}_training.sh
@@ -44,7 +46,7 @@ if [[ "${M61_IN_CONTAINER:-0}" == 1 ]]; then
                 set -- --branch "$group" "$@"
                 group=online
             fi
-            if [[ "$profile" == 63 ]]; then
+            if [[ "$profile" == 63 || "$profile" == 631 || "$profile" == 64 ]]; then
                 python -u -m "$module" train "$@" --group "$group" --reference-root /reference_data \
                     2>&1 | tee -ia "$directory/train.log" || rc=$?
             else
@@ -140,7 +142,7 @@ case "$mode" in
             if [[ -f "$directory/train.exitcode" ]]; then
                 printf '%s %s\n' "$group" "$(<"$directory/train.exitcode")"
                 if [[ -s "$directory/train.csv" ]]; then
-                    if [[ "$profile" == 63 ]]; then
+                    if [[ "$profile" == 63 || "$profile" == 631 || "$profile" == 64 ]]; then
                         python3 -c 'import csv,sys; r=list(csv.DictReader(open(sys.argv[1])))[-1]; print(r["stage"], r["stage_iteration"], "curriculum", r["curriculum_stage"], "joint", r["joint_iteration"], "transitions", r["sim_steps"], "effective commands", r["commands/effective"])' \
                             "$directory/train.csv"
                     elif [[ "$profile" == 622 || "$profile" == 623 ]]; then
@@ -187,6 +189,8 @@ case "$mode" in
             group=all
             (( $# == 0 )) || fail 'M6.2.3 训练使用冻结的 A/B/C 顺序与预算'
         fi ;;
+    unified-evaluate|unified-render)
+        [[ "$profile" == 631 ]] || fail '统一权重复评入口属于 M6.3.1' ;;
     --dry-run|preflight|generator-check|diagnostics|baseline|benchmark|smoke|lifecycle|control-check|ready|evaluate|render|plot|test) ;;
     *) fail "未知命令 $mode" ;;
 esac
@@ -195,8 +199,20 @@ esac
 image=${DOCKER_IMAGE:-supermimic:latest}
 docker image inspect "$image" >/dev/null ||
     fail "当前 Docker 环境无法读取本地镜像 $image"
-generator="$(realpath -e -- "${M61_GENERATOR_ROOT:-../Humanoid_Online_Motion_Generator}")"
-reference="$(realpath -e -- "${M50_REFERENCE_ROOT:-$generator/outputs}")"
+generator_default=../Humanoid_Online_Motion_Generator
+data_default="$generator_default/outputs"
+if [[ "$profile" == 631 || "$profile" == 64 ]]; then
+    # 从 F 的 Git 归档检出源码，参考数据继续只读挂载。
+    generator_default="$repo/.cache/roban_m3141"
+    if [[ -z "${M61_GENERATOR_ROOT:-}" && ! -d "$generator_default/.git" ]]; then
+        bundle="$data_default/m3_14_1/baseline/m3.14.1_source.bundle"
+        git clone --single-branch --branch m3.14.1 "$bundle" "$generator_default"
+    fi
+    [[ -n "${M61_GENERATOR_ROOT:-}" ]] || mkdir -p "$generator_default/outputs"
+fi
+generator="$(realpath -e -- "${M61_GENERATOR_ROOT:-$generator_default}")"
+[[ "$profile" == 631 || "$profile" == 64 ]] || data_default="$generator/outputs"
+reference="$(realpath -e -- "${M50_REFERENCE_ROOT:-$data_default}")"
 model="$(realpath -e -- ../PMT/library/model/roban_s22_0901)"
 mkdir -p "$out" "$repo/.cache/roban_warp"
 runtime=(--pull never --rm --init --network none --shm-size=2g --user "$(id -u):$(id -g)"
@@ -212,10 +228,21 @@ runtime=(--pull never --rm --init --network none --shm-size=2g --user "$(id -u):
     --env WARP_CACHE_PATH=/workspace/supermimic/.cache/roban_warp --env MPLCONFIGDIR=/tmp/roban_mpl
     --env PYTORCH_KERNEL_CACHE_PATH=/tmp/roban_torch --env MUJOCO_GL=egl
     --env NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics --env "M61_COMMAND=$invocation")
-if [[ "$mode" == render || "$mode" == plot ]] && [[ -d /usr/share/fonts/opentype/noto ]]; then
+if [[ "$profile" == 631 || "$profile" == 64 ]]; then
+    commit="$(GIT_OPTIONAL_LOCKS=0 git -C "$generator" rev-parse --verify HEAD)"
+    [[ "$commit" == 6abda705a37c077bfa1f306ca082e3d9d5014dde ]] ||
+        fail "$milestone 需要 M3.14.1-F 的 6abda70，实际为 $commit"
+    GIT_OPTIONAL_LOCKS=0 git -C "$generator" diff-index --quiet HEAD -- roban_motion configs ||
+        fail '生成器源码或配置有未提交变更'
+    [[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$generator" ls-files --others --exclude-standard roban_motion configs)" ]] ||
+        fail '生成器源码或配置存在未追踪文件'
+    runtime+=(--env ROBAN_REFERENCE_REVISION=F --env "M61_GENERATOR_COMMIT=$commit" --env "M61_GENERATOR_ROOT=$generator"
+        --mount "type=bind,source=$reference,target=/workspace/Humanoid_Online_Motion_Generator/outputs,readonly")
+fi
+if [[ "$mode" == render || "$mode" == unified-render || "$mode" == plot ]] && [[ -d /usr/share/fonts/opentype/noto ]]; then
     runtime+=(--mount type=bind,source=/usr/share/fonts/opentype/noto,target=/usr/share/fonts/opentype/noto,readonly)
 fi
-if [[ "$mode" == --dry-run || "$mode" == train || ( ( "$profile" == 623 || "$profile" == 63 ) && "$mode" == preflight ) ]]; then
+if [[ "$mode" == --dry-run || "$mode" == train || ( ( "$profile" == 623 || "$profile" == 63 || "$profile" == 631 || "$profile" == 64 ) && "$mode" == preflight ) ]]; then
     # 当前 SuperMimic 是 linked worktree，Git 元数据在容器挂载之外。
     capture_git() {
         local worktree=$1 label=$2 commit status
@@ -280,9 +307,14 @@ if [[ "$mode" == train ]]; then
                 # 独立的宿主进程上传指标，训练容器继续使用本地 CSV。
                 if [[ ! -s "$directory/swanlab_sync.pid" ]] ||
                     ! kill -0 "$(<"$directory/swanlab_sync.pid")" 2>/dev/null; then
-                    nohup setsid bash "$launcher" swanlab --container "$session" --session "$session" \
-                        --tmux_socket "$session" --experiment_name "$milestone-${online//_/-}" \
-                        </dev/null >/dev/null 2>&1 &
+                    swan=(bash "$launcher" swanlab --container "$session" --session "$session"
+                        --tmux_socket "$session" --experiment_name "$milestone-${online//_/-}")
+                    if [[ "$profile" == 631 || "$profile" == 64 ]] && systemd-run --user --collect --unit="roban-m${profile}-swanlab" \
+                            --working-directory="$repo" "${swan[@]}" >/dev/null 2>&1; then
+                        printf 'SwanLab 已启动宿主同步服务\n'
+                    else
+                        nohup setsid "${swan[@]}" </dev/null >/dev/null 2>&1 &
+                    fi
                 fi
             fi
             exit

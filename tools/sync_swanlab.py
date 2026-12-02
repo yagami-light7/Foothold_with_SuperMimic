@@ -289,6 +289,9 @@ def sync_run(args, swanlab):
                     if m60 and row.get('curriculum_stage'):
                         for key in ('curriculum_stage', 'curriculum_range_fraction', 'commands/effective'):
                             values[f'Curriculum/{key}'] = float(row[key])
+                    if m60 and row.get('reference_checks'):
+                        for key in ('reference_failures', 'reference_failure_rate', 'invalid_replay'):
+                            values[f'Engineering/{key}'] = float(row[key])
                     if m60 and 'actor_bootstrap_beta' in config:
                         # 梯度只在审计轮记录，每个值沿用本地 CSV 的口径。
                         for key in ('actor_reward_gradnorm', 'actor_bootstrap_gradnorm',

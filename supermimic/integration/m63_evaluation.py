@@ -19,12 +19,25 @@ from .m60_task import ReferenceGenerationError, load_source, solver
 from .m60_training import link_checkpoint, write_json
 from .m622_dynamic import serialized
 from .m622_evaluation import evaluate_scripts, write_final_batches
-from .m623_evaluation import tracking_details
+from .m53_metrics import UPPER
+from .m623_evaluation import LEGS, tracking_details
 from .m63_reference import MODES, check_batch, course, finite_case, switch_cases
 from .m63_training import OUTPUT, RUN, config_for
 
 SELECTION_SEEDS = ((63101, False), (63103, True))
 HOLDOUT_SEEDS = ((63711, False), (63719, True), (63731, True))
+
+
+def enabled_modes(cfg):
+    return MODES[:cfg.get('active_mode_count', 4)]
+
+
+def scripted_directions(cfg, seeds):
+    if cfg.get('active_mode_count') == 3:
+        from .m631_reference import dynamic_cases
+
+        return dynamic_cases(cfg, seeds)
+    return switch_cases(cfg, seeds)
 
 
 def short_protocol(cfg):
@@ -33,7 +46,7 @@ def short_protocol(cfg):
         suites.extend(('forward', finite_case(name, cmd, seed, perturb))
                       for name, cmd in (('G06', (.20, 5/6, 0.)), ('G20', (.20, 25/27, 0.)),
                                         ('forward_continuous', course(0, cfg, .28, .64))))
-        for mode, name in enumerate(MODES[1:4], 1):
+        for mode, name in enumerate(enabled_modes(cfg)[1:], 1):
             for i, sign in enumerate((-1, 1)):
                 cmd = course(mode, cfg, .75+i*.15, .40+i*.30, .48, sign)
                 if mode in (1, 2):
@@ -46,7 +59,7 @@ def short_protocol(cfg):
 
 def extended_protocol(cfg):
     suites = []
-    for mode, name in enumerate(MODES[:4]):
+    for mode, name in enumerate(enabled_modes(cfg)):
         for i, sign in enumerate((-1, 1)):
             if mode in (1, 2, 3):
                 cmd = course(mode, cfg, .10+.65*i, .18+.65*i, .15+.85*i, sign)
@@ -56,13 +69,13 @@ def extended_protocol(cfg):
                 ('long', 15.),)
             for label, duration in durations:
                 suites.append((name, Case(f'{name}_{label}_{i}', cmd, round(duration/DT), 63103, 0, True)))
-    suites.extend(('dynamic', c) for c in switch_cases(cfg, SELECTION_SEEDS[:1]))
+    suites.extend(('dynamic', c) for c in scripted_directions(cfg, SELECTION_SEEDS[:1]))
     return suites
 
 
 def final_cases(cfg):
     suites = {}
-    for mode, name in enumerate(MODES[:4]):
+    for mode, name in enumerate(enabled_modes(cfg)):
         suite = []
         for seed, perturb in HOLDOUT_SEEDS:
             if mode == 0:
@@ -78,7 +91,7 @@ def final_cases(cfg):
                     cmd = course(mode, cfg, .4, .73, 1., sign)
                     suite.append(Case(f'{name}_{duration}s_{sign}', cmd, round(duration/DT), seed, 0, perturb))
         suites[name] = suite
-    suites['dynamic'] = switch_cases(cfg, HOLDOUT_SEEDS)
+    suites['dynamic'] = scripted_directions(cfg, HOLDOUT_SEEDS)
     return suites
 
 
@@ -96,6 +109,21 @@ def motion_details(group, case, row, events, data):
     details = tracking_details(group, case, row, events, data)
     load = [e['contact_force_n'] for e in events if e['contact_force_n'] is not None]
     details['mean_touchdown_force_n'] = mean(load) if load else None
+    loads = [e['load_s'] for e in events if e.get('actual_touch_s') is not None]
+    details['continuous_load_s'] = mean(loads) if loads else None
+    for part, joints in (('upper', UPPER), ('lower', LEGS)):
+        # 同时记录实际关节速度和参考角差分，区分参考尖峰与闭环抖动。
+        qd = data['qd'][10:end+1, joints]
+        qref = data['ref_q'][10:case.steps+1, joints]
+        if len(qd):
+            details[f'{part}_speed_rms'] = float(np.sqrt(np.square(qd).mean()))
+        for order, label in ((2, 'acc'), (3, 'jerk')):
+            delta = np.diff(qref, n=order, axis=0)/DT**order
+            if delta.size:
+                details[f'ref_{part}_{label}_peak'] = float(np.abs(delta).max())
+    delta_a = np.diff(data['previous_action'][1:end+1], axis=0)/DT
+    if delta_a.size:
+        details['action_rate_rms'] = float(np.sqrt(np.square(delta_a).mean()))
     if not end:
         return details
     p = data['p'][:end+1]
@@ -139,7 +167,11 @@ def compact(rows):
                            'root_heading_rmse_deg', 'upper_jerk', 'lower_jerk', 'axial_speed_m_s',
                            'yaw_rate_rad_s', 'cumulative_yaw_deg', 'ref_cumulative_yaw_deg', 'turn_radius_m',
                            'center_drift_m', 'swing_clearance_mean_m', 'plan_load_fraction', 'loaded_segment_slide_mean_mm',
-                           'mean_touchdown_force_n', 'spin_180', 'spin_360')
+                           'mean_touchdown_force_n', 'spin_180', 'spin_360', 'continuous_load_s',
+                           'touchdown_timing_rms_s', 'swing_xy_rmse_m', 'swing_z_rmse_m', 'stance_xy_rmse_m',
+                           'upper_speed_rms', 'lower_speed_rms', 'upper_acc', 'lower_acc', 'action_rate_rms',
+                           'ref_upper_acc_peak', 'ref_lower_acc_peak', 'ref_upper_jerk_peak', 'ref_lower_jerk_peak',
+                           'loaded_normal_angular_speed_rms_rad_s')
                           if (x := [r[key] for r in part if r.get(key) is not None])})
             for name, part in by_case.items()}
 
@@ -154,7 +186,8 @@ def ranking(rows):
 
 def gate(stage, rows, cfg):
     basic = {'forward': [r for r in rows if r['mode'] == 'forward' and r['case'] in ('F1', 'F2', 'F3')]}
-    for name in MODES[1:4]:
+    modes = enabled_modes(cfg)
+    for name in modes[1:]:
         key = 'basic' if stage < 2 else 'wide'
         basic[name] = [r for r in rows if r['mode'] == name and f'_{key}_' in r['case']]
     grades = {}
@@ -164,12 +197,12 @@ def gate(stage, rows, cfg):
             limits = (.75, .65) if mode == 'forward' else (.50, .40)
             grades[mode] = dict(survival=survived, matching=matched,
                                 accepted=survived >= limits[0] and matched >= limits[1])
-    return dict(accepted=len(grades) == 4 and all(v['accepted'] for v in grades.values()), modes=grades)
+    return dict(accepted=len(grades) == len(modes) and all(v['accepted'] for v in grades.values()), modes=grades)
 
 
-def periodic(out, root, iteration, *, last=False):
+def periodic(out, root, iteration, *, last=False, cfg=None):
     frozen = json.loads((out/'preflight.json').read_text())
-    cfg = config_for()
+    cfg = cfg or config_for()
     if frozen['protocol'] != protocol(cfg):
         raise ValueError('周期复评协议发生变更')
     directory = out/RUN
@@ -211,10 +244,15 @@ def periodic(out, root, iteration, *, last=False):
                  extended=compact(fixed+mixed), severe=severe,
                  command_effect_ms=[s['effective_ms'] for s in switches if s.get('effective_ms') is not None],
                  recovery_ms=[s['settling_ms'] for s in switches if s['settling_ms'] is not None])
+    if switches and cfg.get('active_mode_count') == 3:
+        alive = sum(s['survived_to_effect'] for s in switches)
+        recovered = len(entry['recovery_ms'])
+        entry['dynamic_recovery'] = dict(survived_to_effect=alive, recovered=recovered,
+                                         rate=recovered/alive if alive else None)
     record['cycles'][str(iteration)] = entry
     if not severe:
         candidates = primary+fixed if full else primary
-        scores = {mode: ranking([r for r in candidates if r['mode'] == mode]) for mode in MODES[:4]}
+        scores = {mode: ranking([r for r in candidates if r['mode'] == mode]) for mode in enabled_modes(cfg)}
         if mixed:
             scores['dynamic'] = ranking(mixed)
             scores['multidirectional'] = tuple(mean(v) for v in zip(*scores.values(), strict=True))
@@ -269,8 +307,8 @@ def interrupted_roll(paths, cases, root, cpu, **kwargs):
     return rows+more_rows, steps+more_steps, commands+more_commands, misses+more_misses, media | more_media
 
 
-def evaluate(out, root, *, interrupted=False):
-    cfg = config_for()
+def evaluate(out, root, *, interrupted=False, cfg=None, historical=None):
+    cfg = cfg or config_for()
     directory = out/RUN
     marker = directory/'train.exitcode'
     code = marker.read_text().strip() if marker.is_file() else ''
@@ -292,6 +330,8 @@ def evaluate(out, root, *, interrupted=False):
     final = out/('interrupted_evaluation' if interrupted else 'final_evaluation')
     final.mkdir(parents=True, exist_ok=True)
     archive = final/'gait_preview.npz'
+    milestone = 'M6.3.1' if cfg.get('generator_revision') == 'F' else 'M6.3'
+    reference_label = 'M3.14.1-F' if milestone == 'M6.3.1' else 'M3.13-R2'
     lock = final/'selected.json'
     selected = json.loads(lock.read_text()) if lock.is_file() else dict(iteration=iteration, batches={})
     if selected['iteration'] != iteration:
@@ -312,13 +352,16 @@ def evaluate(out, root, *, interrupted=False):
             if selected.get('periodic_iteration', last_checked) != last_checked:
                 raise ValueError('断点复评的配对周期权重发生变化')
             selected['periodic_iteration'] = last_checked
-    examples = dict(forward='F2', turning='turning_30s_1', spin='spin_30s_1',
-                    backward='backward_30s_1', dynamic='dynamic_0')
+    examples = dict(forward='F2', turning='turning_30s_1', spin='spin_30s_1', dynamic=suites['dynamic'][0].name)
+    if 'backward' in suites:
+        examples['backward'] = 'backward_30s_1'
 
     def paired(candidates, cases, *args, **kwargs):
         is_forward = cases[0].name.startswith(('F1', 'F2', 'F3', 'forward_'))
         if is_forward or (interrupted and cases[0].finite):
             candidates = candidates | {'A1750': ('online', None)}
+        if historical:
+            candidates = candidates | historical
         if interrupted:
             if cases[0].finite and (other := selected.get('periodic_iteration')):
                 candidates = candidates | {f'M63-{other}': ('online', ckpt/f'iter_{other:04d}.pt')}
@@ -332,12 +375,13 @@ def evaluate(out, root, *, interrupted=False):
     def write_demo(media):
         _, data = load_archive(archive)
         data.update({f'{g}_{key}': value for g, case in media.items() for key, value in case.items()})
-        save_archive(archive, dict(iteration=iteration, modes=list(examples)), data)
+        save_archive(archive, dict(iteration=iteration, modes=list(examples), examples=examples,
+                                   milestone=milestone, reference_label=reference_label), data)
 
     write_final_batches(final, root, paths, suites, selected, demo, write_demo, roll=paired)
 
     from .m63_visuals import heatmaps
-    heatmaps(final)
+    heatmaps(final, policy_label=milestone)
 
 
 def render(out, root, *, interrupted=False):

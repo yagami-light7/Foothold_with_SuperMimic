@@ -152,7 +152,8 @@ class ScriptTrace:
         first = g.ring.get(ids, cut+1)
         if not (bool((revision == old_revision+1).all() & first.valid.all() & (revision == first.version).all()) and
                 plan_times and publish_times):
-            raise ReferenceGenerationError('未发布新版本的有效参考节点')
+            raise ReferenceGenerationError(f'帧 {tick} 未发布新版本的有效参考节点，环境 {list(envs)}，'
+                                           f'原指令 {prior}，请求 {commands}')
         # 预计生效点只用于缩小检查窗口，以消费节点的真实版本和指令盖章。
         ticks = head[:, None]+offsets
         select = g.ring.get(ids, ticks)
