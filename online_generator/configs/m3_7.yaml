@@ -1,0 +1,22 @@
+# 统一源初态。周期以整数采样步配置，表中按 50 Hz 换成交替落脚频率。
+source_clip: forward_012
+m36_config: configs/m3_6.yaml
+output_directory: outputs/m3_7
+step_width_m: 0.24
+swing_ratio: 0.40
+landing_clearance_m: 0.003
+start_delay_s: 0.60
+end_delay_s: 0.60
+number_of_steps: 4
+preview_fraction: 0.75
+# 行格式为编号、类别、步长 m、交替周期的采样间隔数、偏航率 rad/s、抬脚高度 m。
+cases:
+  - [F1, forward, 0.140, 60, 0.00, 0.045]
+  - [F2, forward, 0.170, 50, 0.00, 0.050]
+  - [F3, forward, 0.200, 45, 0.00, 0.055]
+  - [T1, turning, 0.135, 60, 0.09, 0.045]
+  - [T2, turning, 0.165, 50, 0.16, 0.050]
+  - [T3, turning, 0.190, 45, 0.24, 0.055]
+  - [S1, spin, 0.002, 60, 0.08, 0.045]
+  - [S2, spin, 0.004, 50, 0.16, 0.050]
+  - [S3, spin, 0.006, 45, 0.24, 0.055]

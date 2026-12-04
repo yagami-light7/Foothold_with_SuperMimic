@@ -1,0 +1,57 @@
+# 固定列为外部指令发出时刻 s、步长 m、交替步频 Hz、单脚摆动比例、偏航率 rad/s。
+output_directory: outputs/m3_9
+m36_config: configs/m3_6.yaml
+step_width_m: 0.24
+swing_height_m: 0.05
+landing_clearance_m: 0.003
+initial_prepare_s: 0.40
+preview_fraction: 0.75
+cases:
+  E1:
+    directory: e1_continuous_forward
+    duration_s: 30
+    commands:
+      - [0, 0.17, 1.0, 0.40, 0.0]
+  E2:
+    directory: e2_variable_step_length
+    duration_s: 20
+    commands:
+      - [0, 0.14, 1.0, 0.40, 0.0]
+      - [5, 0.20, 1.0, 0.40, 0.0]
+      - [10, 0.17, 1.0, 0.40, 0.0]
+      - [15, 0.14, 1.0, 0.40, 0.0]
+  E3:
+    directory: e3_variable_frequency
+    duration_s: 20
+    commands:
+      - [0, 0.17, 0.8333333333333334, 0.40, 0.0]
+      - [5, 0.17, 1.0, 0.40, 0.0]
+      - [10, 0.17, 1.1111111111111112, 0.40, 0.0]
+      - [15, 0.17, 0.8333333333333334, 0.40, 0.0]
+  E4:
+    directory: e4_variable_turning
+    duration_s: 20
+    commands:
+      - [0, 0.17, 1.0, 0.40, 0.0]
+      - [5, 0.165, 1.0, 0.40, 0.16]
+      - [10, 0.165, 1.0, 0.40, -0.16]
+      - [15, 0.17, 1.0, 0.40, 0.0]
+  E5:
+    directory: e5_forward_stop_backward
+    duration_s: 20
+    commands:
+      - [0, 0.17, 1.0, 0.40, 0.0]
+      - [5, 0.0, 0.0, 0.40, 0.0]
+      - [8, -0.14, 1.0, 0.40, 0.0]
+      - [15, 0.0, 0.0, 0.40, 0.0]
+  E6:
+    directory: e6_comprehensive
+    duration_s: 30
+    commands:
+      - [0, 0.0, 0.0, 0.40, 0.0]
+      - [3, 0.14, 1.0, 0.40, 0.0]
+      - [8, 0.20, 1.0, 0.40, 0.0]
+      - [13, 0.165, 1.1111111111111112, 0.40, 0.16]
+      - [18, 0.0, 1.0, 0.40, 0.16]
+      - [23, 0.17, 1.0, 0.40, 0.0]
+      - [27, 0.0, 0.0, 0.40, 0.0]

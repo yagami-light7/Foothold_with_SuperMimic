@@ -1,0 +1,11 @@
+# 直接读取 M3.10 归档的固定先验，避免再次筛选。
+prior: outputs/m3_10/fixed_prior/periodic_prior.npz
+output: outputs/m3_11
+future_frames: 86
+protected_frames: 26
+refill_frames: 10
+root_lookahead_frames: 10
+batch_sizes: [1, 16, 64, 256, 512, 1024, 2048, 4096]
+rollout_envs: [16, 64, 256]
+repeats: 3
+seed: 311

@@ -1,0 +1,31 @@
+# 原动作库、机器人及历史参考均只读。
+library: ../PMT/TCRS/outputs/roban_motion_dataset
+solver_config: configs/m3_3.yaml
+newton_config: configs/newton_validation.yaml
+output_directory: outputs/m3_6
+clips:
+  E0: standing_011
+  E3: forward_012
+  E4: backward_007
+  E5: spin_001
+  E5R: spin_005
+  E6: turning_025
+weights:
+  com: 0.0
+  root_xy: 45.0
+  root_z: 100.0
+  root_orientation: 24.0
+  posture: 1.0
+  velocity: 0.0003
+  acceleration: 0.0000002
+  root_velocity: 0.003
+  root_acceleration: 0.000001
+upper:
+  posture_weight: 8.0
+  velocity_weight: 0.01
+  acceleration_weight: 0.00002
+  maximum_deviation_rad: 0.12
+  maximum_correction_velocity_rad_s: 1.5
+  maximum_correction_acceleration_rad_s2: 12.0
+# 在保持同一目标的前提下，从候选窗口实测后选定正式预瞄。
+preview_fractions: [0.25, 0.5, 0.75]
