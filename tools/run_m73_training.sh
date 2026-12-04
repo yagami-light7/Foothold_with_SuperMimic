@@ -5,11 +5,11 @@ mimic="$(cd "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 root="$(cd "${M73_GENERATOR_ROOT:-$mimic/../Humanoid_Online_Motion_Generator}" && pwd)"
 output="$mimic/outputs/m7_3"
 cache=/tmp/roban-m73-cache
-mode="${1:?请选择 generator、smoke、train、start、status 或 worker}"
+mode="${1:?请选择 generator、smoke、eval-smoke、train、start、status 或 worker}"
 shift
 mkdir -p "$output" "$cache"
 case "$mode" in
-  generator|smoke|train)
+  generator|smoke|eval-smoke|train)
     project=/workspace/Foothold/Humanoid_Online_Motion_Generator
     peer=/workspace/Foothold/MySupermimic
     assets="$(cd "$root/../PMT/library/model/roban_s22_0901" && pwd)"
@@ -44,6 +44,13 @@ case "$mode" in
     printf '%s\n' "$$" >"$output/train.pid"
     printf 'running\n' >"$output/train.exitcode"
     set +e
+    # 监控单独运行，只发送聚合数值；网络错误不会打断训练。
+    (
+      exec 9>&-
+      py="$mimic/.venv-swanlab/bin/python"
+      "$py" "$root/roban_motion/m73_swanlab.py" "$output" ||
+        "$py" "$root/roban_motion/m73_swanlab.py" "$output" --mode offline
+    ) </dev/null >>"$output/swanlab.log" 2>&1 &
     "$mimic/tools/run_m73_training.sh" train "$@" >>"$output/train.log" 2>&1
     code=$?
     printf '%s\n' "$code" >"$output/train.exitcode"
@@ -51,7 +58,7 @@ case "$mode" in
     ;;
   status)
     [[ ! -s "$output/train.exitcode" ]] || cat "$output/train.exitcode"
-    [[ ! -s "$output/train.csv" ]] || tail -2 "$output/train.csv"
+    [[ ! -s "$output/train.log" ]] || tail -4 "$output/train.log"
     [[ ! -s "$output/swanlab_run_id" ]] || cat "$output/swanlab_run_id"
     ;;
   *) exit 2 ;;
