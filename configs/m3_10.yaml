@@ -1,0 +1,73 @@
+# 全部实验共用同一套机器、周期和精度。命令参数由测试端按时逐条发送。
+shared_config: configs/m3_6.yaml
+offline_config: configs/m3_9.yaml
+source_clip: forward_012
+standing_clip: standing_011
+output_directory: outputs/m3_10
+buffer:
+  horizon_frames: 86
+  refill_frames: 10
+  committed_frames: 26
+  root_lookahead_frames: 10
+steps:
+  width_m: 0.24
+  swing_height_m: 0.05
+  clearance_m: 0.003
+  swing_ratio: 0.40
+  prepare_s: 0.40
+benchmark_repetitions: 3
+cases:
+  O1:
+    directory: o1_continuous_forward
+    duration_s: 60
+    commands:
+      - [0, 0.17, 1.0, 0.0]
+  O2:
+    directory: o2_variable_length
+    duration_s: 60
+    commands:
+      - [0, 0.14, 1.0, 0.0]
+      - [15, 0.17, 1.0, 0.0]
+      - [30, 0.20, 1.0, 0.0]
+      - [45, 0.14, 1.0, 0.0]
+  O3:
+    directory: o3_variable_frequency
+    duration_s: 60
+    commands:
+      - [0, 0.17, 0.8333333333333334, 0.0]
+      - [15, 0.17, 1.0, 0.0]
+      - [30, 0.17, 1.1111111111111112, 0.0]
+      - [45, 0.17, 0.8333333333333334, 0.0]
+  O4:
+    directory: o4_turning
+    duration_s: 60
+    commands:
+      - [0, 0.17, 1.0, 0.0]
+      - [12, 0.165, 1.0, 0.16]
+      - [24, 0.165, 1.0, -0.16]
+      - [36, 0.0, 1.0, 0.16]
+      - [48, 0.17, 1.0, 0.0]
+  O5:
+    directory: o5_start_stop_backward
+    duration_s: 60
+    commands:
+      - [0, 0, 0, 0]
+      - [4, 0.17, 1.0, 0]
+      - [15, 0, 0, 0]
+      - [22, -0.14, 1.0, 0]
+      - [35, 0, 0, 0]
+      - [43, 0.14, 1.0, 0]
+  O6:
+    directory: o6_interactive
+    duration_s: 120
+    seed: 31006
+    change_period_s: 6
+    choices:
+      - [0.14, 1.0, 0.0]
+      - [0.20, 1.0, 0.0]
+      - [0.17, 0.8333333333333334, 0.0]
+      - [0.165, 1.1111111111111112, 0.16]
+      - [0.165, 1.0, -0.16]
+      - [0.0, 1.0, 0.16]
+      - [0, 0, 0]
+      - [-0.14, 1.0, 0.0]

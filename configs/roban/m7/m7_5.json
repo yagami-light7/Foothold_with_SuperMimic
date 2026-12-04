@@ -1,0 +1,17 @@
+{
+  "seed": 175,
+  "source": "outputs/m7_4/checkpoints/best_best_unified.pt",
+  "source_joint": 2500,
+  "stage_boundaries": [2000, 4000],
+  "max_step_cm": [3, 3, 5, 5],
+  "terrain_probabilities": [[0.25, 0.25, 0.50, 0.0], [0.20, 0.25, 0.55, 0.0], [0.20, 0.20, 0.60, 0.0], [0.20, 0.20, 0.25, 0.35]],
+  "heightmap": {
+    "forward_m": [-0.25, 0.55],
+    "lateral_m": [-0.30, 0.30],
+    "resolution_m": 0.02,
+    "nominal_root_z_m": 0.7697,
+    "height_clip_m": 0.30,
+    "latent_dim": 32,
+    "version": 1
+  }
+}

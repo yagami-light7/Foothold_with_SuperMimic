@@ -1,0 +1,10 @@
+# M3.1 独立期望 CoM 规划；不修改原 M2 或 Newton 配置。
+reference_directory: outputs/m2
+output_directory: outputs/m3_1
+safety_margin_m: 0.01
+maximum_velocity_m_s: 0.15
+maximum_acceleration_m_s2: 0.5
+maximum_preparation_duration_s: 3.0
+pre_shift_enabled: true
+# Δ=名义CoM_z−名义Root_z；采用 root+Δ，原任务减号冲突在计划/报告说明。
+vertical_convention: root_plus_signed_offset

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roban-online-motion-generator"
+version = "0.1.0"
+description = "Roban：cuRobo 模型验证与 TCRS 风格平地连续运动参考生成"
+requires-python = ">=3.12,<3.13"
+dependencies = ["numpy==2.5.1", "scipy==1.17.0", "PyYAML==6.0.3", "mujoco==3.12.0"]
+
+[project.optional-dependencies]
+gpu = [
+    "torch==2.11.0", "warp-lang==1.17.0", "cuda-core==1.0.0",
+    "cuda-bindings==13.3.1", "cuda-pathfinder==1.6.0",
+    "nvidia-cuda-runtime==13.0.96", "nvidia-cuda-nvrtc==13.0.88",
+    "yourdfpy==0.0.60", "viser==1.1.1", "numpy-quaternion==2024.0.13",
+    "setuptools_scm==10.3.4", "wheel==0.48.0", "importlib_resources",
+    "matplotlib", "networkx", "trimesh", "Pillow", "tqdm",
+]
+test = ["pytest==9.2.0"]
+optimization = ["daqp==0.8.5"]
+
+[project.scripts]
+roban-check = "roban_motion.cli:main"
+roban-generate = "roban_motion.m2:main"
+roban-validate-newton = "roban_newton_validation.runner:main"
+
+[tool.setuptools.packages.find]
+include = ["roban_motion*", "roban_newton_validation*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:cacheprovider"

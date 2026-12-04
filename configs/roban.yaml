@@ -1,0 +1,16 @@
+# 路径相对于本项目；可用命令行参数覆盖资产根目录。
+asset_root: ../PMT/library/model/roban_s22_0901
+urdf: urdf/biped_s17_verified_handball_fixedhead.urdf
+mjcf: xml/biped_s17_verified_handball_fixedhead.xml
+scene: xml/scene.xml
+base_link: base_link
+pelvis: waist_yaw_link
+left_foot: leg_l6_link
+right_foot: leg_r6_link
+# 两种源模型的固定相机安装座采用不同名称，但局部位姿相同。
+mjcf_link_aliases:
+  camera_base: head_camera_base
+# scene.xml 的 home 关节角全为零；落地高度按原始脚底几何重新计算。
+standing_joint_positions: {}
+position_tolerance_m: 0.001
+orientation_tolerance_rad: 0.01

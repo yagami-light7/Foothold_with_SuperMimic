@@ -1,0 +1,22 @@
+# 有限 Pilot 模板。训练入口根据实测验收结果判断是否启动。
+checkpoint: ../MySupermimic/outputs/m5_0/checkpoints/best_multi_reference.pt
+num_envs: 64
+provider_mode: hybrid
+online_probabilities: [0.25, 0.50, 0.75, 1.00]
+pilot:
+  online_probabilities: [0.25, 0.50, 1.00]
+  adaptation_iterations: 2
+  joint_iterations_per_stage: 2
+  iteration_budget: 8
+  collection_steps_per_iteration: 32
+actor_lr: 0.00005
+horizon: 16
+wm_window: 4
+goal_frames: 10
+goal_dt: 0.1
+replay_steps: 512
+gait_command:
+  step_length: [0.14, 0.20]
+  step_frequency: [0.8333333333333334, 1.1111111111111112]
+  yaw_rate: 0.0
+  dynamic_within_episode: false

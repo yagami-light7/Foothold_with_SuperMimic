@@ -1,0 +1,51 @@
+# M3.2 只读原 M2/M3.1，所有数值结果保存在独立目录。
+reference_directory: outputs/m2
+com_directory: outputs/m3_1
+output_directory: outputs/m3_3/sqp
+qp_backend: daqp
+jacobian_difference_step: 0.001
+jacobian_absolute_tolerance: 0.0002
+endpoint_iterations: 70
+root_weight_scales: [0.1, 1.0, 100.0]
+# 各系数直接乘残差平方；位置 m、角度 rad、时间 s，不额外归一化。
+weights:
+  com: 100000.0
+  root_xy: 100.0
+  root_z: 2000.0
+  root_orientation: 200.0
+  posture: 0.1
+  velocity: 0.002
+  acceleration: 0.000002
+  root_velocity: 0.02
+  root_acceleration: 0.00002
+settings:
+  maximum_iterations: 35
+  trust_translation_m: 0.02
+  trust_rotation_rad: 0.10
+  trust_joint_rad: 0.12
+  root_xy_bound_m: 0.20
+  root_z_lower_m: -0.12
+  root_z_upper_m: 0.01
+  root_angle_bound_rad: 0.35
+  foot_position_tolerance_m: 0.001
+  foot_orientation_tolerance_rad: 0.01
+  foot_restoration_position_m: 0.0000002
+  foot_restoration_orientation_rad: 0.000002
+  com_tolerance_m: 0.002
+  damping: 0.00001
+  rank_relative_tolerance: 0.000001
+  rank_absolute_tolerance: 0.00000001
+  step_tolerance: 0.00002
+  line_search_steps: 9
+  restoration_steps: 3
+  damping_retries: 6
+  maximum_damping: 1000.0
+  projected_gradient_tolerance: 0.0001
+validation:
+  tracking_tolerance_m: 0.002
+  root_position_tolerance_m: 0.25
+  root_orientation_tolerance_rad: 0.10
+
+# 启用完整步长回溯、受约束足恢复及精度停滞诊断。
+numerical_robustness: true
+kinematic_animation: false

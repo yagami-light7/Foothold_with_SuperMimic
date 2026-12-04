@@ -1,0 +1,30 @@
+# 复用 M3.12 参考与 SuperMimic 真正使用的控制和 BPTT 时钟。
+output: outputs/m3_13
+seed: 313
+control_dt: 0.02
+reference:
+  future: 86
+  previous: 23
+  protect: 26
+  bptt: 16
+  goal_frames: 10
+  goal_dt: 0.1
+  temporal_block: 10
+  replay_steps: 512
+  online_probability: 0.25
+  step_length: [0.14, 0.20]
+  step_frequency: [0.8333333333333334, 1.1111111111111112]
+  yaw_rate: 0.0
+benchmark:
+  batch_sizes: [16, 64, 256, 512, 1024, 2048, 4096]
+  reset_ratios: [0.01, 0.10, 0.50, 1.00]
+  repetitions: 3
+  short_steps: 30
+  standard_steps: 420
+  long_steps: 10000
+  audit_stride: 50
+  steady_update_stride: 100
+policy:
+  source: ../MySupermimic/outputs/m5_0/checkpoints/best_multi_reference.pt
+  expect_iteration: 5500
+  manifest: ../MySupermimic/configs/roban/m5_0_motion_library.json

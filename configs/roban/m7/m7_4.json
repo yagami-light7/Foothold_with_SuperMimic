@@ -1,0 +1,13 @@
+{
+  "source": "outputs/m7_3/checkpoints/best_unified_final.pt",
+  "source_joint": 6000,
+  "seed": 174,
+  "adaptation_iterations": 500,
+  "joint_iterations": 6000,
+  "checkpoint_every": 100,
+  "short_evaluation_every": 250,
+  "long_evaluation_every": 500,
+  "stage_boundaries": [1500, 3500],
+  "terrain_probabilities": [[0.30, 0.30, 0.40, 0.0], [0.25, 0.25, 0.50, 0.0], [0.20, 0.25, 0.55, 0.0], [0.20, 0.20, 0.25, 0.35]],
+  "release": {"survival": 0.95, "strict_landing": 0.95, "completion": 0.90, "foot_rmse_m": 0.025, "tilt_deg": 3.0, "max_edge_n": 100}
+}

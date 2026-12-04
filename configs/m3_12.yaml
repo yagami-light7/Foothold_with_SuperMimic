@@ -1,0 +1,22 @@
+# 固定沿用 M3.10 样条与 M3.11 在线输入约定。
+prior: outputs/m3_10/fixed_prior/periodic_prior.npz
+output: outputs/m3_12
+seed: 311
+dt: 0.02
+position_limit_m: 0.0001
+orientation_limit_rad: 0.001
+stance_drift_limit_m: 0.0002
+ik:
+  iterations: 4
+  precision: P2
+  cuda_backend: warp_fused
+  local_root_dofs: 3
+  # 历史原 SQP 修正的上界向上取整，角顺序为 yaw/pitch/roll。
+  local_root_caps: [0.054, 0.054, 0.021, 0.032, 0.061, 0.062]
+batch_sizes: [1, 16, 64, 256, 512, 1024, 2048, 4096]
+repeats: 3
+online:
+  future_frames: 86
+  bptt_future_frames: 66
+  protected_frames: 26
+  refill_frames: 10

@@ -1,0 +1,15 @@
+# 读取 M3.3 的数值设置和独立验收阈值，正式生成不读取旧动作片段。
+sqp_baseline_config: configs/m3_3.yaml
+com_baseline_config: configs/m3_1.yaml
+newton_config: configs/newton_validation.yaml
+output_directory: outputs/m3_5
+# Root Z 和躯干姿态为软目标，CoM 与原零空间任务用相同单位。
+weights:
+  root_xy: 0.0
+  root_z: 20.0
+  root_orientation: 40.0
+sqp:
+  restart_count: 2
+# CoM 安全域沿用 M3.1。
+lipm:
+  safety_margin_m: 0.010

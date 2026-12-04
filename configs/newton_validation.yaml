@@ -1,0 +1,25 @@
+# 独立验证配置；只注册已经生成的 M2 基线，不生成未来 M3 参考。
+variant: baseline_m2
+reference_variants:
+  # 未来只添加实际参考目录，并保持同一 schema；初态会与此基线逐场景比较。
+  baseline_m2: outputs/m2
+assets:
+  mjcf_path: /mnt/sage_data/workspace/Foothold/PMT/library/model/roban_s22_0901/xml/biped_s17_verified_handball_fixedhead.xml
+  urdf_path: /mnt/sage_data/workspace/Foothold/PMT/library/model/roban_s22_0901/urdf/biped_s17_verified_handball_fixedhead.urdf
+  usd_path: /mnt/sage_data/workspace/Foothold/MySupermimic/assets/roban/usd/biped_s17_verified_handball_fixedhead/biped_s17_verified_handball_fixedhead.usda
+  ground_usd_path: /mnt/sage_data/workspace/Foothold/MySupermimic/configs/roban/flat_ground.usda
+# 参考 50 Hz，控制与物理均为 800 Hz；B1 每控制步写 Root。
+# 原 200 Hz 控制存在踝关节采样振荡，对照结果保留在原输出目录。
+control_dt: 0.00125
+physics_substeps: 1
+gravity: [0.0, 0.0, -9.81]
+contact_threshold_n: 1.0
+fall:
+  minimum_root_height_m: 0.45
+  maximum_root_tilt_deg: 60.0
+  sustain_seconds: 0.1
+pd:
+  # 仿真暂定值，沿用既有 Roban 测试约定；并非硬件辨识结果。
+  leg_waist_kp: 200.0
+  arm_kp: 80.0
+  damping_ratio: 1.0
