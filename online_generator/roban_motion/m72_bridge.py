@@ -53,7 +53,7 @@ class TerrainReward:
     def contract(self):
         return dict(version=1,mode="world_ground_truth",wm_dim=self.dim,episode_terrain="fixed_scene")
 
-    def clearance(self, sole, rotation):
+    def foot_gaps(self, sole, rotation):
         offset = (rotation[:,:,None]@self.offset[...,None]).squeeze(-1)
         centers = sole[...,None,:]+offset
         axes = self.basis[None]@rotation[:,:,None].mT
@@ -61,7 +61,10 @@ class TerrainReward:
         size = self.size.expand(len(sole),-1,-1,-1).flatten(0,1)
         kind = self.kind.expand(len(sole),-1,-1).flatten(0,1)
         gap = self.geom._ground(centers.double().flatten(0,1), axes.double().flatten(0,1), size, kind, ids)
-        return gap.amin(-1).reshape(len(sole),2).to(sole)
+        return gap.reshape(len(sole),2,-1).to(sole)
+
+    def clearance(self, sole, rotation):
+        return self.foot_gaps(sole,rotation).amin(-1)
 
     def foot_state(self, state):
         p,r,v,w = self.kin.forward(*state)

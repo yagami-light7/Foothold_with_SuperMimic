@@ -110,10 +110,10 @@ class HeightRuntime(StairRuntime):
         return super().resume_catalogue(), self.heightmap.spec
 
 
-def height_runtime(args, cfg, batch, motion, original):
+def height_runtime(args, cfg, batch, motion, original, *, runtime_type=HeightRuntime):
     cpu = setup()[2]
     terrain, groups, entries, meta = recipe(BASE)
-    ref = HeightRuntime(cpu, motion, original, batch, entries, args.device, terrain, groups, meta)
+    ref = runtime_type(cpu, motion, original, batch, entries, args.device, terrain, groups, meta)
     query = ref.terrain.terrain
     p = query.parameters
     stair = p[:, 5] > 0

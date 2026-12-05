@@ -202,10 +202,21 @@ def make_task(original, *, shared=True, layered=True, terrain=None):
             centers=bp[:,self.collision_ids]+(bR[:,self.collision_ids]@self.collision_offsets[...,None]).squeeze(-1)
             delta=terrain.collision_delta(centers,self.collision_radii)
             contribution=delta*(self.cfg.collision*.02)
+            if hasattr(terrain, "contact_reward"):
+                foot, rotation, _ = local.motion.feet(S)
+                raw, weighted = terrain.contact_reward(foot, rotation, ref)
+                correction = sum(weighted.values())
+                if terms:
+                    reward, details = result
+                    details.update(raw)
+                    details.update({key + "_contribution": value for key, value in weighted.items()})
+                    details["m75_reward"] = reward + contribution
+                    details["m76_reward_delta"] = correction
+                contribution = contribution + correction
             if terms:
                 reward,details=result
                 details["collision"]=details["collision"]+delta
-                details["collision_contribution"]=details["collision_contribution"]+contribution
+                details["collision_contribution"]=details["collision_contribution"]+delta*(self.cfg.collision*.02)
                 return reward+contribution,details
             return result+contribution
 

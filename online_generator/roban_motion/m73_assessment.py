@@ -69,7 +69,7 @@ def freeze_wm(c, path, *, groups=None):
 
 
 @torch.no_grad()
-def wm_panel(c, data, iteration):
+def wm_panel(c, data, iteration, *, extended=False):
     wm, ref = c.learner.wm,c.ref
     p = {k:x.to(c.sim.device) for k,x in data.items() if isinstance(x,torch.Tensor)}
     td = p["terrain"][:,0]
@@ -104,6 +104,12 @@ def wm_panel(c, data, iteration):
                           joint_velocity=x[:,33:],foot_position=predict_sole-true_sole,clearance=gap,
                           reward=reward-true_reward,
                           termination=ref.task.termination(state,clock).float()-p["term"][:,step].float())
+            landing = None
+            if extended:
+                chord = (predict_r-true_r).square().sum((-1,-2)).sqrt() / (2. * np.sqrt(2.))
+                fields["foot_orientation_deg"] = torch.rad2deg(2. * chord.clamp(0, 1).asin())
+                event = ticket.sample(clock[:,None],("landing_window","contact"))
+                landing = event["contact"][:,0] & (event["landing_window"][:,0] > 0)
             categories = list(enumerate(ref.groups))
             if "panel" in p:
                 categories=list(enumerate(data["panel_names"]))
@@ -115,8 +121,14 @@ def wm_panel(c, data, iteration):
                 mask = group==side
                 if not bool(mask.any()):
                     continue
-                rows.append(dict(iteration=iteration,terrain=label,horizon=step+1,windows=int(mask.sum()),
-                    **{f"{k}_rmse":float(v[mask].square().mean().sqrt()) for k,v in fields.items()}))
+                row = dict(iteration=iteration,terrain=label,horizon=step+1,windows=int(mask.sum()),
+                    **{f"{k}_rmse":float(v[mask].square().mean().sqrt()) for k,v in fields.items()})
+                if extended:
+                    selected = mask[:,None] & landing
+                    row["touchdown_clearance_samples"] = int(selected.sum())
+                    if row["touchdown_clearance_samples"]:
+                        row["touchdown_clearance_rmse"] = float(gap[selected].square().mean().sqrt())
+                rows.append(row)
     return rows
 
 

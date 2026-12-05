@@ -229,6 +229,9 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None,allow_batch_red
     choice=release_run(output)
     batch=int(choice["batch"])
     fixture=torch.load(fixture_path or output/"wm_validation.pt",map_location="cpu",weights_only=True)
+    extended = "contact_reward" in cfg
+    if extended:
+        fixture.pop("r", None)
     checkpoints=output/"checkpoints"
     last=checkpoints/"last.pt"
     if args.resume!=last.exists():
@@ -260,7 +263,7 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None,allow_batch_red
 
         def run_panel(stage,adapt,sub,step):
             nonlocal recent_counts
-            wm=wm_panel(c,fixture,step)
+            wm=wm_panel(c,fixture,step,extended=extended)
             merge_results(output/"wm_validation.csv",wm,("iteration","terrain","horizon"))
             finite=all(math.isfinite(float(v)) for r in wm for key,v in r.items() if key.endswith("_rmse"))
             sane=finite and all(r["root_position_rmse"]<.20 and r["foot_position_rmse"]<.20
@@ -303,6 +306,10 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None,allow_batch_red
                     stale.unlink()
             if hooks is not None and progress["stage"]!=stage:
                 link_checkpoint(last,checkpoints/f"stage_{progress['stage']}_at_{step:05d}.pt")
+            joint=progress["joint"]
+            if extended and joint and joint%cfg["long_evaluation_every"]==0:
+                # M7.6 的适应轮数不是 500 的整数倍，按实际联合轮次保留整点权重。
+                link_checkpoint(last,checkpoints/f"joint_{joint:05d}.pt")
             for name in chosen:
                 link_checkpoint(last,checkpoints/f"best_{name}.pt")
 
@@ -313,12 +320,14 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None,allow_batch_red
             print(f"从第 {step} 轮断点补跑 J{sub} 周期评估",flush=True)
             commit(stage,step,run_panel(stage,False,sub,step))
 
-        while progress["joint"]<cfg["joint_iterations"]:
+        while progress["joint"]<cfg["joint_iterations"] and not progress.get("stop_training"):
             stage=progress["stage"]
             adapt=progress["adaptation"]<cfg["adaptation_iterations"]
             k=progress["adaptation"]+progress["joint"]
             t=perf_counter()
             before=(c.steps,c.counts.clone(),c.learner.sample_counts.clone(),c.metric_sums.clone())
+            if extended:
+                contact_before = c.contact_totals()
             c.learner.learning_rate(progress["joint"])
             for _ in range(round((k+1)*unit)-round(k*unit)):
                 c.step(actor=not adapt,audit=k%250==0)
@@ -326,6 +335,8 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None,allow_batch_red
             progress["adaptation" if adapt else "joint"]+=1
             sub=progress["adaptation" if adapt else "joint"]
             rec=metrics(c,progress,result,before,perf_counter()-t)
+            if extended:
+                rec.update(c.contact_metrics(contact_before,rec["transitions"]))
             append(output/"train.csv",rec)
             fault_streak=fault_streak+1 if rec["invalid_replay"] else 0
             if fault_streak>=3 or rec["invalid_replay"]>max(4,rec["transitions"]*.02):
@@ -335,7 +346,8 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None,allow_batch_red
                 usage = f"｜快照 {pool.capacity-pool.available}/{pool.capacity}" if hooks is not None else ""
                 print(f"迭代 {k+1}｜课程 {stage}｜WM {rec['wm_loss']:.4f}｜Critic {rec['v_loss']:.4f}"
                       f"｜有效 Transition {rec['transitions']}｜异常 {rec['invalid_replay']}{usage}",flush=True)
-            panel = (adapt and sub in (100,250,500)) or (not adapt and sub%cfg["short_evaluation_every"]==0)
+            panel = (adapt and sub in (100,250,cfg["adaptation_iterations"])) or (
+                not adapt and sub%cfg["short_evaluation_every"]==0)
             protect_eval=hooks is not None and panel and not adapt
             if protect_eval:
                 # 保存本轮更新和采样计数，便于独立评估中断后原地恢复。

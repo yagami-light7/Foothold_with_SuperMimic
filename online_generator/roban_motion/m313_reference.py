@@ -24,7 +24,7 @@ ACTOR_FIELDS = ("foot_p", "foot_R", "contact", "phase", "root_p", "root_R")
 CRITIC_FIELDS = ("root_p", "root_R", "root_v", "root_w", "q", "qd")
 REWARD_FIELDS = ("q", "root_R", "root_p", "quality", "foot_p", "foot_R", "foot_v", "contact",
                  "contact_valid", "stance_p", "hand", "swing_envelope", "landing_window", "landing_mix",
-                 "landing_goal", "foot_w")
+                 "landing_goal", "foot_w", "phase")
 
 
 def _columns():

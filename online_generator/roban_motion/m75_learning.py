@@ -10,19 +10,33 @@ from .m75_networks import HeightPolicy, HeightWorldModel, load_legacy
 
 
 class HeightLearner(Learner):
-    def __init__(self, runtime, saved, pars, cfg):
-        super().__init__(runtime, saved, pars, cfg)
+    def __init__(self, runtime, saved, pars, cfg, *, conditioned=False):
         device = runtime.commands.device
         heightmap = runtime.heightmap
         latent = heightmap.spec["latent_dim"]
+        inputs = {"pi": "dec.0.weight", "wm": "net.0.weight"}
+        if conditioned:
+            # 复用旧值函数与调度器初始化，随后严格恢复同构高程网络的全部权重与统计。
+            legacy = {name: {k: v for k, v in saved[name].items() if not k.startswith("terrain_encoder.")}
+                      for name in inputs}
+            for name, key in inputs.items():
+                legacy[name][key] = legacy[name][key][:, :-latent]
+        else:
+            legacy = {}
+        super().__init__(runtime, saved | legacy, pars, cfg)
         self.pi = HeightPolicy(runtime.task, pars, heightmap).to(device=device, memory_format=torch.channels_last)
         self.wm = HeightWorldModel(runtime.terrain, heightmap).to(device=device, memory_format=torch.channels_last)
         self.wm.in_norm = TerrainNorm(self.wm.in_norm)
-        load_legacy(self.pi, saved["pi"], "dec.0.weight", latent)
-        load_legacy(self.wm, saved["wm"], "net.0.weight", latent)
+        for name, key in inputs.items():
+            model = getattr(self, name)
+            if conditioned:
+                model.load_state_dict(saved[name])
+            else:
+                load_legacy(model, saved[name], key, latent)
         self.optimizers["pi"] = torch.optim.Adam(self.pi.parameters(), lr=pars.actor_lr, betas=(.9, .95))
         self.optimizers["wm"] = torch.optim.Adam(self.wm.parameters(), lr=pars.lr)
         self.audit_maps = None
+        self.reward_audit = None
 
     def simulation(self, start, history, ticket, end, *, task=None):
         task = task or self.task
@@ -71,8 +85,12 @@ class HeightLearner(Learner):
         state_all = tuple(flat(rows) for rows in zip(*states, strict=True))
         post = tuple(value[len(f):] for value in state_all)
         post_frame, steps = flat(fs[1:]), flat(eps[1:])
-        reward = task.reward(post, post_frame, flat(actions), flat(lasts), command=ticket.repeat(self.horizon),
-                             ep_step=steps, a_prev2=flat(older_actions), pd_target=flat(targets)).view(self.horizon, -1)
+        reward = task.reward(post, post_frame, flat(actions), flat(lasts), terms=self.reward_audit is not None,
+                             command=ticket.repeat(self.horizon),
+                             ep_step=steps, a_prev2=flat(older_actions), pd_target=flat(targets))
+        if self.reward_audit is not None:
+            reward, details = reward
+        reward = reward.view(self.horizon, -1)
         soft = task.soft_termination(post, post_frame, ep_step=steps).view_as(reward)
         terminal = torch.where(torch.stack(fs[1:]) >= end, 1., soft)
         alive = (1. - terminal).cumprod(0)
@@ -81,6 +99,9 @@ class HeightLearner(Learner):
         critic_end = torch.cat((task.critic_features(state, f, xi, command=ticket, ep_step=ep), goal), -1)
         bootstrap = (self.config.gamma ** self.horizon) * alive[-1] * bound_bootstrap(self.critic(critic_end), self.value_upper)
         immediate = (discount[:, None] * prefix * reward).sum(0)
+        if self.reward_audit is not None:
+            for key in ("m75_reward", "contact_tilt_contribution", "contact_heading_contribution", "contact_height_contribution"):
+                self.reward_audit[key] = (discount[:, None] * prefix * details[key].view_as(reward)).sum(0).mean()
         with torch.no_grad():
             features = task.critic_features(tuple(x.detach() for x in state_all), flat(fs),
                                             xi.repeat(self.horizon + 1, 1), command=ticket.repeat(self.horizon + 1),

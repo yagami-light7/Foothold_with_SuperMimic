@@ -337,6 +337,9 @@ class Collection:
     def policy_action(self, packed_state, terrain, history, goal):
         return self.learner.pi(history, goal, action_noise=self.pars.action_noise)
 
+    def record_reward(self, terms, valid, clip):
+        pass
+
     @torch.no_grad()
     def step(self, *, actor=False, audit=False, force_reset=False):
         sim,ref,task,timing = self.sim,self.ref,self.task,self.timing
@@ -431,6 +434,7 @@ class Collection:
             dest.scatter_add_(0,group,data.long())
         self.metric_sums += torch.stack((reward[valid].sum(),terms["foot_rmse"][valid].square().sum(),
                                         terms["root_position_error"][valid].square().sum()))
+        self.record_reward(terms, valid, ticket.clip)
         self.valid_total += count
         sim.ep_step,sim.f,sim.a_prev = clock+1,clock+1,action.clone()
         if bool(reset.any()):

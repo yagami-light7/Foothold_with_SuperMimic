@@ -9,8 +9,9 @@ from .m73_final_metrics import events
 
 
 class StairContacts:
-    def __init__(self,base,expected):
+    def __init__(self,base,expected,*,positions=False):
         self.base=base
+        self.positions=positions
         self.pieces={i:expected[name][:2] for i,label in enumerate(base.backend.get_model().shape_label)
                      if (name:=next((n for n in expected if f"/{n}/" in label),None)) is not None}
 
@@ -30,7 +31,12 @@ class StairContacts:
         self.level=np.full((b.env.N,2),-1,dtype=np.int64)
         self.top=np.zeros((b.env.N,2,5))
         self.edge=np.zeros((b.env.N,2,2))
-        for x,y,v,u in zip(a,d,force,normal,strict=True):
+        if self.positions:
+            pose=wp.to_torch(b.backend.get_state_0().body_q).cpu().numpy()
+            points=wp.to_torch(c.rigid_contact_point0)[:n][take].cpu().numpy()
+            self.contact_xyz=np.zeros((b.env.N,2,3))
+            weight=np.zeros((b.env.N,2))
+        for k,(x,y,v,u) in enumerate(zip(a,d,force,normal,strict=True)):
             ground,body=(x,y) if b.shape_body[x]<0 else (y,x)
             if ground not in self.pieces:
                 continue
@@ -43,10 +49,22 @@ class StairContacts:
             level=self.pieces[ground][1]
             if abs(u[2])>=.85:
                 self.top[env,foot,level]+=abs(float(v[2]))
+                if self.positions:
+                    # 使用最终 Newton 子步的踏面承重接触点，转换到试次坐标系。
+                    point=points[k]
+                    body0=b.shape_body[x]
+                    if body0>=0:
+                        point=Rotation.from_quat(pose[body0,3:]).apply(point)+pose[body0,:3]
+                    self.contact_xyz[env,foot]+=abs(float(v[2]))*point
+                    weight[env,foot]+=abs(float(v[2]))
             if abs(u[0])>=.70:
                 value=abs(float(np.dot(v[:3],u)))
                 self.edge[env,foot,0]+=int(value>10.)
                 self.edge[env,foot,1]=max(self.edge[env,foot,1],value)
+        if self.positions:
+            origins=b.env.scene.env_origins.cpu().numpy()
+            self.contact_xyz=np.where(weight[...,None]>10.,
+                self.contact_xyz/np.maximum(weight[...,None],1e-6)-origins[:,None,:],np.nan)
         return aggregate_ground_contacts(b.shape_body,b.labels,a,d,force,b.env.N,foot_body_names=b.foot_body_names)
 
 
@@ -111,6 +129,7 @@ class Evaluation:
             for name in filter(None,e["reasons"].split("|")):
                 failures[name]=failures.get(name,0)+1
             if "actual_s" not in e:
+                self.contact_event(i,t,e|dict(strict_matched=0))
                 continue
             f=int(round(e["actual_s"]/.02)); k=int(round(e["touch_s"]/.02))
             side=int(e["foot"]=="right")
@@ -133,6 +152,10 @@ class Evaluation:
             for name in failed_geometry:
                 failures[name]=failures.get(name,0)+1
             ok=e["matched"] and not failed_geometry
+            self.contact_event(i,t,e|dict(strict_matched=int(ok),expected_tread=dst,contact_tread=seen,
+                               height_error_mm=float((t["foot"][f,side,2]-target[2]+.003)*1000),
+                               orientation_error_deg=float(np.degrees(delta)),support_fraction=area,
+                               reasons="|".join(filter(None,(e["reasons"],*failed_geometry)))))
             strict+=int(ok)
             if dst==m.levels and ok:
                 transfer|=1<<side
@@ -157,6 +180,9 @@ class Evaluation:
             self.window_candidates(i,t,row,wrong_frames)
 
     def window_candidates(self,*_):
+        pass
+
+    def contact_event(self,*_):
         pass
 
 

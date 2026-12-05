@@ -61,11 +61,12 @@ def audit_imagination(c):
 class WindowCapture(Evaluation):
     strict_diagnostics=True
     labels=("current_edge","current_switch","current_wrong_tread","current_scrape","current_pre_fall")
+    probe_suites=("D2",)
 
     def __init__(self,c,entries,expected,command_lanes=None):
         super().__init__(c,entries,expected,command_lanes)
         self.frames,self.controls,self.windows={},{},[]
-        probes=[i for i,(_,e) in enumerate(entries) if e.name.startswith("D2")]
+        probes=[i for i,(_,e) in enumerate(entries) if e.name.startswith(self.probe_suites)]
         self.probe=torch.tensor(probes,device=c.sim.device,dtype=torch.long)
         self.indices={env:j for j,env in enumerate(probes)}
         self.end=max((int(c.ref.lengths[entries[i][0]]) for i in probes), default=-1)
@@ -83,10 +84,9 @@ class WindowCapture(Evaluation):
     def window_candidates(self,i,t,row,wrong_frames):
         if i not in self.indices:
             return
-        clip,entry=self.entries[i]
+        clip,_=self.entries[i]
         course=self.c.ref.courses[clip]
         last=int(row["steps"])
-        j=self.indices[i]
         edge=course.ref.surface[0]+course.ref.surface[5]
         nearby=np.flatnonzero((np.abs(t["foot"][:last+1,:,0]-edge)<.05).any(1))
         switch=np.flatnonzero(np.diff(t["ref_contact"][:last+1].astype(int),axis=0).any(1))+1
@@ -94,23 +94,27 @@ class WindowCapture(Evaluation):
                                & (t["force"][:last+1]>10)).any(1))
         fall=[last] if row["termination"]=="fall_height_or_tilt" else []
         for tag,candidates in enumerate((nearby,switch,wrong_frames,scrape,fall)):
-            if last<16 or not len(candidates):
-                continue
-            frame=int(candidates[len(candidates)//2])
-            start=min(max(0,frame-8),last-16)
-            a=[self.frames.get(k) for k in range(start,start+17)]
-            u=[self.controls.get(k) for k in range(start,start+16)]
-            if any(x is None for x in (*a,*u)) or not all(bool(x["alive"][j]) for x in u):
-                continue
-            if not all(x["episode"][j]==a[0]["episode"][j] and x["f"][j]==a[0]["f"][j]+k
-                       for k,x in enumerate(a)):
-                continue
-            stack=lambda data,key:torch.stack([x[key][j] for x in data])
-            item={k:stack(u,k) for k in ("a","a_prev","a_prev2","pd_target","a_exec","xi")}
-            item.update(s=stack(a[:-1],"s"),s1=stack(a[1:],"s"),record=stack(a,"record"),
-                        versions=stack(a,"version"),term=stack(a[1:],"term"),f=stack(a[:-1],"f"),
-                        episode=stack(a[:-1],"episode"),terrain=torch.full((16,),entry.terrain),panel=torch.tensor(tag))
-            self.windows.append(item)
+            if len(candidates):
+                self.add_window(i,tag,int(candidates[len(candidates)//2]),last)
+
+    def add_window(self,i,tag,frame,last):
+        if last<16:
+            return
+        j=self.indices[i]
+        start=min(max(0,frame-8),last-16)
+        a=[self.frames.get(k) for k in range(start,start+17)]
+        u=[self.controls.get(k) for k in range(start,start+16)]
+        if any(x is None for x in (*a,*u)) or not all(bool(x["alive"][j]) for x in u):
+            return
+        if not all(x["episode"][j]==a[0]["episode"][j] and x["f"][j]==a[0]["f"][j]+k
+                   for k,x in enumerate(a)):
+            return
+        stack=lambda data,key:torch.stack([x[key][j] for x in data])
+        item={k:stack(u,k) for k in ("a","a_prev","a_prev2","pd_target","a_exec","xi")}
+        item.update(s=stack(a[:-1],"s"),s1=stack(a[1:],"s"),record=stack(a,"record"),
+                    versions=stack(a,"version"),term=stack(a[1:],"term"),f=stack(a[:-1],"f"),
+                    episode=stack(a[:-1],"episode"),terrain=torch.full((16,),self.entries[i][1].terrain),panel=torch.tensor(tag))
+        self.windows.append(item)
 
 
 @torch.no_grad()
