@@ -65,16 +65,19 @@ class TerrainGeometry(BatchedGeometry):
             xy = self.radius(basis[..., :2].mT, size, kind)
             inner, outer = p[..., :2]-xy, p[..., :2]+xy
         if self.columns:
-            width = torch.where(run > 0, run, 1.)
-            start = ((inner[..., 0]-x0)/width).floor()
-            raw = start[..., None]+torch.arange(self.columns, device=p.device)
-            level = t.column(raw, ids[:, None, None])
-            left = x0[..., None]+raw*width[..., None]
-            right = left+width[..., None]
+            if hasattr(t,"stair_cells"):
+                left,right,stair_z,valid=(a[:,None] for a in t.stair_cells(ids))
+            else:
+                width = torch.where(run > 0, run, 1.)
+                start = ((inner[..., 0]-x0)/width).floor()
+                raw = start[..., None]+torch.arange(self.columns, device=p.device)
+                level = t.column(raw, ids[:, None, None])
+                left = x0[..., None]+raw*width[..., None]
+                right = left+width[..., None]
+                stair_z = z0[..., None]+level*rise[..., None]
+                valid = True
             # 仅判断碰撞体的投影范围内可能相交的踏面体柱。
-            covers = (left <= outer[..., 0, None]+1e-12) & (right >= inner[..., 0, None]-1e-12)
-            # 将同一平台延展为相邻等高体柱，竖直高度的上界到边界都保持保守。
-            stair_z = z0[..., None]+level*rise[..., None]
+            covers = valid & (left <= outer[..., 0, None]+1e-12) & (right >= inner[..., 0, None]-1e-12)
             axes = torch.stack((self.stair_axes, torch.zeros_like(self.stair_axes), self.stair_vertical))
             projection = (p @ axes)[..., None, :]
             extent = self.radius((basis @ axes).mT, size, kind)[..., None, :]

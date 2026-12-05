@@ -139,7 +139,7 @@ def terrain_solids(robot, case, height_map=None):
             yield (f"cell_{iy}_{ix}", np.array([x,y,h[iy,ix]]), np.array([1.,0.,0.,0.]),
                    np.array([resolution/2,resolution/2,(h[iy,ix]-bottom)/2]))
         return
-    model = terrain_model(robot,case.surface,case.levels)
+    model = terrain_model(robot,case.surface,case.levels,getattr(case,"profile",()))
     for i in np.flatnonzero(model.geom_bodyid==0):
         p = model.geom_pos[i].copy()
         q = model.geom_quat[i].copy()

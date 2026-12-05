@@ -121,12 +121,15 @@ def runtime(args,batch,motion,original):
 
 
 @contextmanager
-def simulation(args,cfg,batch,pars,motion,original,cpu,ref):
+def simulation(args,cfg,batch,pars,motion,original,cpu,ref,*,observe_substeps=False):
     from isaaclab.app import launch_simulation
     from supermimic.integration.m4_task import make_m4_sim
 
     scene,positions,expected=stair_scene(batch,cpu.tasks.robot,ref.surfaces)
     physics=make_m4_sim(args.device,pars)
+    if observe_substeps:
+        # 数值观察使用相同积分调用的逐子步路径，不修改求解器或积分参数。
+        physics.physics.use_cuda_graph=False
     with launch_simulation(physics,Namespace(device=args.device,visualizer=None,headless=True)):
         sim=TerrainSim(physics,batch,motion,original,seed=cfg["seed"],gamma=pars.gamma,goals=original.goals,scene_cfg=scene)
         sim.tile_origins=positions.to(args.device)
@@ -170,22 +173,22 @@ def evaluation_worker(args,cfg):
     args.result.write_text(json.dumps(rows,default=lambda value:value.item()))
 
 
-def periodic_evaluation(args,c,iteration,*,full,module="roban_motion.m7_4",receive=None):
+def periodic_evaluation(args,c,iteration,*,full,module="roban_motion.m7_4",receive=None,entries=None,worker_prefix=()):
     # 释放训练缓存，让独立的小批量 Newton 进程只加载待测 Actor。
     device=c.sim.device
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
-    entries=evaluation_entries(c.ref,full)
+    entries=evaluation_entries(c.ref,full) if entries is None else entries
     with TemporaryDirectory(prefix="m74-eval-") as scratch:
         actor,result=Path(scratch)/"actor.pt",Path(scratch)/"rows.json"
         torch.save({k:v.detach().cpu() for k,v in c.learner.pi.state_dict().items()},actor)
-        command=[sys.executable,"-u","-m",module,"eval-worker","--output",str(args.output),
+        command=[*worker_prefix,sys.executable,"-u","-m",module,"eval-worker","--output",str(args.output),
                  "--device",str(device),"--actor",str(actor),"--result",str(result),"--iteration",str(iteration)]
         if full:
             command.append("--full")
         for batch in (32,16,8):
             free,total=torch.cuda.mem_get_info(device)
-            print(f"J{iteration} 周期评估｜{len(entries)} 项｜B{batch}｜评估前可用显存 {free//2**20}/{total//2**20} MiB",
+            print(f"J{iteration} 周期评估｜{len(entries)} 项｜B{batch}｜训练卡当前空闲显存 {free//2**20}/{total//2**20} MiB",
                   flush=True)
             worker=subprocess.run([*command,"--batch",str(batch)],stderr=subprocess.PIPE,text=True,check=False)
             if worker.returncode==0:

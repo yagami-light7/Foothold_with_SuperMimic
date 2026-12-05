@@ -226,10 +226,12 @@ class TerrainMotionGenerator(TerrainTemporalGenerator):
         support = torch.cat((self.anchors.read(ids, past).position[..., 2],
                              course.anchors.position[rows, offsets, :, 2]), 1)
         trace = {}
+        margins=getattr(self.foothold.terrain,"root_margins",None)
         with torch.profiler.record_function("terrain.root_height"):
             plan = root.plan(feet, post, self._guide_history(history), history.guide_quaternion, self.standing[ids], count,
                              self.stitch_tick[ids], self.stitch[ids], renew, tail, active,
-                             support_z=support, height_trace=trace)
+                             support_z=support, height_trace=trace,
+                             height_margin=None if margins is None else margins[self.terrain_ids[ids]])
         self.stitch_tick[ids], self.stitch[ids] = plan.stitch_tick, plan.stitch
         if self.debug is not None or getattr(self, "diagnose_height", False):
             bad_height = active & ~trace["qp_ok"]

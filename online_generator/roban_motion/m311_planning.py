@@ -319,7 +319,7 @@ class BatchedRoot:
         return root, quat, pose[..., :21]
 
     def plan(self, history, new, guide_p, guide_q, standing, count,
-             stitch_tick, polynomial, renew, tail, active, *, support_z=None, height_trace=None):
+             stitch_tick, polynomial, renew, tail, active, *, support_z=None, height_trace=None,height_margin=None):
         course = FootNode(*(torch.cat((a, b), dim=1) for a, b in zip(history, new, strict=True)))
         roots, quat, posture = self.ideal(course, standing, support_z)
         before = history.center.shape[1]
@@ -335,6 +335,10 @@ class BatchedRoot:
             polynomial = choose(renew, coeff, polynomial)
             stitch_tick = torch.where(renew, tail, stitch_tick)
         roots, quat, posture = roots[:, current].clone(), quat[:, current], posture[:, current]
+        if height_margin is not None:
+            # 只为已验收的连续楼梯在首 30 帧建立根高余量。原 QP 硬约束保持生效。
+            ticks=tail[:,None]+torch.arange(1,roots.shape[1]+1,device=roots.device)
+            roots[...,2]-=height_margin[:,None]*smooth(ticks.to(roots.dtype)/30.)
         if bool((active & (tail-stitch_tick < 15)).any()):
             steps = torch.arange(1, roots.shape[1]+1, device=roots.device)
             t = ((tail[:, None]+steps-stitch_tick[:, None]).to(roots.dtype)*DT/.30).clamp(0., 1.)

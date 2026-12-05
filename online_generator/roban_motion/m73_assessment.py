@@ -182,6 +182,7 @@ def _cycle_batch(c, iteration, entries, perturbation, read_only_pose, *, capture
     broken = torch.zeros_like(alive)
     stages = {0:"",1:"fall_height_or_tilt",2:"physics_guard",3:"nonfoot_terrain",4:"reference"}
     sensors = sim.ground_contacts() if capture is None or not hasattr(capture,"sensors") else capture.sensors(sim)
+    integrate = getattr(capture,"integrate",checked_physics)
     history = None
     traces = {}
     geom = ref.terrain.geom
@@ -248,7 +249,7 @@ def _cycle_batch(c, iteration, entries, perturbation, read_only_pose, *, capture
         if capture is not None:
             capture.control(k,action,pd,alive)
         with read_only_pose(sim.robot):
-            _,good = checked_physics(sim,state,pd,isolate_recoverable=True)
+            _,good = integrate(sim,state,pd,isolate_recoverable=True)
         if good is not None:
             failed = torch.where(alive & ~good,2,failed)
         if capture is not None and sim.a_prev2 is not None:

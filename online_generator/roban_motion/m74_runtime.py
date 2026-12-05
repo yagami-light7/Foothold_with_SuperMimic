@@ -105,14 +105,15 @@ class StairRuntime(Runtime):
     groups=GROUPS
     terrain_batch_type=StairTerrain
 
-    def __init__(self,cpu,motion,original,count,entries,device,terrain,groups,meta):
+    def __init__(self,cpu,motion,original,count,entries,device,terrain,groups,meta,*,
+                 generator_type=RefinedTerrainGenerator,terrain_bank=None):
         from supermimic.integration.m64_domain import ExpandedAPI
 
-        class Generator(ExpandedAPI,RefinedTerrainGenerator):
+        class Generator(ExpandedAPI,generator_type):
             """扩展平地许可使用原 M6.4 API，台阶只接受冻结外部计划。"""
 
         super().__init__(cpu,motion,original,count,entries,device,generator_type=Generator,terrain_cases=terrain,
-                         terrain_group_ids=groups)
+                         terrain_group_ids=groups,terrain_bank=terrain_bank)
         self.courses=meta
         self.surfaces=terrain
         g=self.generator

@@ -1,0 +1,30 @@
+{
+  "seed": 177,
+  "source": "outputs/m7_6/checkpoints/best_unified_final.pt",
+  "source_joint": 3000,
+  "num_envs": 256,
+  "adaptation_iterations": 400,
+  "joint_iterations": 6000,
+  "wm_lr": 0.0002,
+  "critic_lr": 0.0002,
+  "actor_lr": 0.00002,
+  "utd": 0.4,
+  "utd_reference_envs": 256,
+  "wm_window": 4,
+  "horizon": 16,
+  "actor_bootstrap_beta": 1.0,
+  "buffer_steps": 512,
+  "warmup_steps": 128,
+  "checkpoint_every": 100,
+  "short_evaluation_every": 250,
+  "long_evaluation_every": 500,
+  "terrain_probabilities": [0.15, 0.15, 0.20, 0.50],
+  "course_stages": [
+    {"height_cm": [2, 5], "depth_cm": [25, 40], "levels": [2, 3], "variable": false},
+    {"height_cm": [3, 6], "depth_cm": [30, 40], "levels": [2, 4], "variable": false},
+    {"height_cm": [4, 10], "depth_cm": [27, 45], "levels": [3, 6], "variable": false},
+    {"height_cm": [3, 15], "depth_cm": [25, 45], "levels": [4, 8], "variable": false},
+    {"height_cm": [3, 15], "depth_cm": [25, 45], "levels": [4, 8], "variable": true}
+  ],
+  "release": {"survival": 0.95, "strict_landing": 0.95, "completion": 0.90, "foot_rmse_m": 0.025, "tilt_deg": 3, "max_edge_n": 100}
+}

@@ -33,6 +33,8 @@ class Case:
     aims: tuple = ()
     levels: tuple = (0, 0)
     end: int = 155
+    profile: tuple = ()
+    root_margin: float = 0.
 
 
 def cases():
@@ -159,9 +161,9 @@ class Capture:
         return result
 
 
-def generate(cpu, selected, device, *, chunked=False, generator_type=TerrainMotionGenerator):
+def generate(cpu, selected, device, *, chunked=False, generator_type=TerrainMotionGenerator, terrain=None):
     g = make_generator(cpu, selected, device, ids=torch.arange(len(selected), device=device),
-                       generator_type=generator_type)
+                       generator_type=generator_type,terrain=terrain)
     g.reset(g.envs, gait_commands=_commands(g, selected))
     plan, present, _ = _plans(g, selected)
     capture = Capture(g, selected)
@@ -220,7 +222,7 @@ STAIR_TILE_HALF_LENGTH = 6.
 STAIR_TILE_HALF_WIDTH = 1.5
 
 
-def terrain_model(robot, surface, limits):
+def terrain_model(robot, surface, limits, profile=()):
     """在原模型副本替换世界地面，可供独立几何诊断和完整 Roban 渲染。"""
     spec = mujoco.MjSpec.from_file(str(robot.asset_root/robot.settings["scene"]))
     floor = next(g for g in spec.worldbody.geoms if g.name == "floor")
@@ -235,10 +237,14 @@ def terrain_model(robot, surface, limits):
         return spec.compile()
     spec.delete(floor)
     lo, hi = (int(a) for a in limits)
-    for i in range(lo, hi+1):
-        left = -STAIR_TILE_HALF_LENGTH if i == lo else x+i*run
-        right = STAIR_TILE_HALF_LENGTH if i == hi else x+(i+1)*run
-        high, bottom = z+i*rise, -1.
+    if profile:
+        from .m77_terrain import tread_intervals
+        treads = tread_intervals(surface,limits,profile)
+    else:
+        treads = [( -STAIR_TILE_HALF_LENGTH if i == lo else x+i*run,
+                   STAIR_TILE_HALF_LENGTH if i == hi else x+(i+1)*run,z+i*rise) for i in range(lo,hi+1)]
+    for i,(left,right,high) in enumerate(treads,start=lo):
+        bottom = -1.
         spec.worldbody.add_geom(name=f"terrain_{i}", type=mujoco.mjtGeom.mjGEOM_BOX,
                                 pos=[(left+right)/2, 0., (high+bottom)/2],
                                 size=[(right-left)/2, STAIR_TILE_HALF_WIDTH, (high-bottom)/2],
@@ -325,7 +331,7 @@ def validate_reference(robot, data, case, *, dynamics=False, actual_root=False):
     dyn = RobanDynamics(robot)
     ref = make_reference(robot, data)
     positions = dyn.reference_qpos(ref)
-    model = terrain_model(robot, case.surface, case.levels)
+    model = terrain_model(robot, case.surface, case.levels, case.profile)
     # 独立具名关节索引与原副本一致，检查后用同一构型数组回放。
     assert [model.jnt_qposadr[model.joint(n).id] for n in robot.joint_names] == dyn.drive_qpos_indices.tolist()
     pos, rot, gap, feet, body, swept, depth, foot_curve, native = _independent_geometry(robot, data, model, positions)

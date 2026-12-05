@@ -93,12 +93,13 @@ class Runtime:
     terrain_batch_type = TerrainBatch
 
     def __init__(self, cpu, motion, original, count, entries, device, *, generator_type=RefinedTerrainGenerator,
-                 terrain_cases=None, terrain_group_ids=None):
+                 terrain_cases=None, terrain_group_ids=None, terrain_bank=None):
         self.entries = tuple(entries)
         initial = [plan("",i,(.16,1.,0.),245) for i in range(len(TERRAINS))] if terrain_cases is None else terrain_cases
         # 地形目录独立于环境数，B8 也可复位到目录任意已验收地形。
         from .terrain import AnalyticTerrain
-        bank = AnalyticTerrain([c.surface for c in initial],levels=[c.levels for c in initial])
+        bank = terrain_bank if terrain_bank is not None else AnalyticTerrain(
+            [c.surface for c in initial],levels=[c.levels for c in initial])
         self.generator = make_generator(cpu,[initial[0]]*count,device,terrain=bank,
                                         generator_type=generator_type)
         g = self.generator

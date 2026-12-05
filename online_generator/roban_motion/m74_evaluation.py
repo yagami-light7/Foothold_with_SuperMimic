@@ -14,13 +14,15 @@ class StairContacts:
         self.positions=positions
         self.pieces={i:expected[name][:2] for i,label in enumerate(base.backend.get_model().shape_label)
                      if (name:=next((n for n in expected if f"/{n}/" in label),None)) is not None}
+        self.tread_count=max(5,1+max((value[1] for value in self.pieces.values()),default=-1))
 
-    def read(self,ids):
+    def read(self,ids,state=None):
         from supermimic.standing_diagnostics import aggregate_ground_contacts, ground_contact_subset
 
         b=self.base
         wp, c=b.wp,b.contacts
-        b.backend._solver.update_contacts(c,b.backend.get_state_0())
+        state = b.backend.get_state_0() if state is None else state
+        b.backend._solver.update_contacts(c,state)
         n=int(wp.to_torch(c.rigid_contact_count).sum())
         s0=wp.to_torch(c.rigid_contact_shape0)[:n].long()
         s1=wp.to_torch(c.rigid_contact_shape1)[:n].long()
@@ -29,10 +31,11 @@ class StairContacts:
         force=wp.to_torch(c.force)[:n][take].cpu().numpy()
         normal=wp.to_torch(c.rigid_contact_normal)[:n][take].cpu().numpy()
         self.level=np.full((b.env.N,2),-1,dtype=np.int64)
-        self.top=np.zeros((b.env.N,2,5))
+        self.top=np.zeros((b.env.N,2,self.tread_count))
         self.edge=np.zeros((b.env.N,2,2))
+        self.edge_force_sum=np.zeros((b.env.N,2))
         if self.positions:
-            pose=wp.to_torch(b.backend.get_state_0().body_q).cpu().numpy()
+            pose=wp.to_torch(state.body_q).cpu().numpy()
             points=wp.to_torch(c.rigid_contact_point0)[:n][take].cpu().numpy()
             self.contact_xyz=np.zeros((b.env.N,2,3))
             weight=np.zeros((b.env.N,2))
@@ -59,6 +62,7 @@ class StairContacts:
                     weight[env,foot]+=abs(float(v[2]))
             if abs(u[0])>=.70:
                 value=abs(float(np.dot(v[:3],u)))
+                self.edge_force_sum[env,foot]+=value
                 self.edge[env,foot,0]+=int(value>10.)
                 self.edge[env,foot,1]=max(self.edge[env,foot,1],value)
         if self.positions:
@@ -121,8 +125,7 @@ class Evaluation:
         z_err=[]; angles=[]; areas=[]; wrong=0
         failures={}
         wrong_frames=[]
-        x0,_,_,_,_,width,rise=m.ref.surface
-        index=lambda x: int(np.clip(np.floor((x-x0)/width),0,m.levels))
+        index,interval=self.tread_rules(m)
         original=sum(e["matched"] for e in events(t,last,{}))
         assert original==row["matched"]
         for e in events(scratch,last,{}):
@@ -143,8 +146,7 @@ class Evaluation:
             delta=Rotation.from_matrix(t["sole_R"][f,side].T@t["target_R"][k,side]).magnitude()
             poly=self.c.ref.terrain.corners[side].cpu().numpy()@t["sole_R"][f,side].T+t["foot"][f,side]
             # 用实际足底凸多边形在当前目标踏面的交面积，边侧外伸不算支撑。
-            area=platform_fraction(poly[:,:2],x0+dst*width if dst else -np.inf,
-                                   x0+(dst+1)*width if dst<m.levels else np.inf)
+            area=platform_fraction(poly[:,:2],*interval(dst))
             z_err.append(err); angles.append(np.degrees(delta)); areas.append(area)
             failed_geometry=tuple(name for name, passed in (
                 ("wrong_tread",seen==dst),("height",err<=.009),
@@ -184,6 +186,13 @@ class Evaluation:
 
     def contact_event(self,*_):
         pass
+
+    def tread_rules(self,course):
+        x0,_,_,_,_,width,_=course.ref.surface
+        index=lambda x:int(np.clip(np.floor((x-x0)/width),0,course.levels))
+        interval=lambda dst:(x0+dst*width if dst else -np.inf,
+                             x0+(dst+1)*width if dst<course.levels else np.inf)
+        return index,interval
 
 
 def platform_fraction(poly,lo,hi):

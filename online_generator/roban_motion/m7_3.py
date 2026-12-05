@@ -112,12 +112,12 @@ class Curriculum:
         return chosen
 
 
-def source(device, cfg):
+def source(device, cfg, *, checkpoint=None):
     from supermimic.integration.m50_reference import MANIFEST
     from supermimic.integration.m50_task import build_m50_task
     from supermimic.kinematics import RobotKinematics
 
-    ck = torch.load(SOURCE/"checkpoints/last.pt",map_location="cpu",mmap=True,weights_only=False)
+    ck = torch.load(checkpoint or SOURCE/"checkpoints/last.pt",map_location="cpu",mmap=True,weights_only=False)
     if ck["progress"]["joint"]!=6000:
         raise ValueError("初始化要求冻结的 M6.4 J6000 last.pt")
     p = Namespace(**ck["args"])
