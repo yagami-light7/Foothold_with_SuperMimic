@@ -286,7 +286,7 @@ def benchmark(args, cfg, *, audit=False):
         print(record,flush=True)
 
 
-def release(output):
+def release(output,*,resume=False,resume_batch=None):
     initialization(output)
     measured={int(r["batch"]):r for r in read_table(output / "smoke.csv")}
     if (set(measured)!={8,128,256,512} or int(measured[8]["reclaimed"])<=0 or
@@ -295,6 +295,12 @@ def release(output):
         raise ValueError("需要 R0–R3 与 B128/B256/B512 实测结果")
     safe=[row for batch,row in measured.items() if batch>=128 and row["status"]=="ok"
           and float(row["gpu_used_mib"])<=7300 and float(row["free_after_cache_mib"])>=1200]
+    if resume:
+        saved=torch.load(output/"checkpoints"/"last.pt",map_location="cpu",weights_only=True,mmap=True)
+        batch=saved["batch"] if resume_batch is None else resume_batch
+        if batch>saved["batch"]:
+            raise ValueError("恢复时的环境数须小于或等于断点环境数")
+        safe=[row for row in safe if int(row["batch"])==batch]
     if not safe:
         raise RuntimeError("未找到具备独立评估显存余量的训练批量")
     return max(safe,key=lambda r:float(r["transitions_per_s"]))
@@ -345,7 +351,11 @@ def cycle(args,c,iteration,*,full):
             save_checkpoint(args.output/"wm_current.pt",data)
             print(f"J{iteration} 当前策略 WM 验证｜{len(data['panel'])} 个窗口",flush=True)
 
-    return periodic_evaluation(args,c,iteration,full=full,module="roban_motion.m7_5",receive=collect)
+    rows=periodic_evaluation(args,c,iteration,full=full,module="roban_motion.m7_5",receive=collect)
+    # WM 验证在训练进程中进行，回到 Newton 前释放刚结束的评估分配。
+    torch.cuda.synchronize(c.sim.device)
+    torch.cuda.empty_cache()
+    return rows
 
 
 def advance_course(rows,p,cfg):
@@ -374,11 +384,14 @@ def main():
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--batch",type=int,default=128)
     ap.add_argument("--resume",action="store_true")
+    ap.add_argument("--resume-batch",type=int,choices=(128,256,512),help="从断点恢复时可减少环境数")
     ap.add_argument("--actor",type=Path)
     ap.add_argument("--result",type=Path)
     ap.add_argument("--iteration",type=int)
     ap.add_argument("--full",action="store_true")
     args = ap.parse_args()
+    if args.resume_batch is not None and (args.mode!="train" or not args.resume):
+        ap.error("--resume-batch 须与 train --resume 一起使用")
     if args.mode=="eval-worker" and (args.actor is None or args.result is None or args.iteration is None):
         ap.error("eval-worker 需要待测 Actor、结果路径和轮次")
     if args.mode=="smoke" and args.batch not in (128,256,512):
@@ -400,8 +413,9 @@ def main():
         evaluation_worker(args,cfg)
     else:
         args.adaptation_iterations=cfg["adaptation_iterations"]
-        train(args,cfg,hooks=(create,verify_start,release,effective,partial(cycle,args),advance_course,choose),milestone="M7.5",
-              fixture_path=BASE/"wm_validation.pt")
+        release_run=partial(release,resume=args.resume,resume_batch=args.resume_batch)
+        train(args,cfg,hooks=(create,verify_start,release_run,effective,partial(cycle,args),advance_course,choose),milestone="M7.5",
+              fixture_path=BASE/"wm_validation.pt",allow_batch_reduction=args.resume_batch is not None)
 
 
 if __name__ == "__main__":

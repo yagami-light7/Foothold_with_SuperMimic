@@ -125,9 +125,11 @@ def snapshot(c,progress,path):
     save_checkpoint(path,payload)
 
 
-def restore(c,path):
+def restore(c,path,*,allow_batch_reduction=False):
     saved=torch.load(path,map_location="cpu",weights_only=False,mmap=True)
-    if saved["batch"]!=c.sim.N or saved["terrain_version"]!=c.ref.terrain_version:
+    saved_batch=saved["batch"]
+    compatible_batch=saved_batch==c.sim.N or (allow_batch_reduction and 0<c.sim.N<saved_batch)
+    if not compatible_batch or saved["terrain_version"]!=c.ref.terrain_version:
         raise ValueError("断点的批次或地形版本与当前工程门禁不一致")
     if c.ref.terrain_version!=TERRAIN_VERSION and saved.get("terrain_catalogue")!=c.ref.resume_catalogue():
         raise ValueError("断点地形目录或外部足步顺序已变化")
@@ -136,7 +138,8 @@ def restore(c,path):
     torch.cuda.set_rng_state(saved["rng_cuda"],c.sim.device)
     c.sim.restore_curriculum(saved["reset_rng"])
     c.sample.rng.set_state(saved["terrain_rng"])
-    c.sample.resets.copy_(saved["reset_counts"])
+    # Replay 与世界实例在恢复时重建。缩批只保留继续使用的环境复位计数。
+    c.sample.resets.copy_(saved["reset_counts"][:c.sim.N])
     progress=saved["progress"]
     c.sample.set_stage(progress["stage"],wide=progress["wide"],dynamic=progress["dynamic"])
     c.sample.pr=c.sample.pr.new_tensor(progress["probabilities"])
@@ -212,7 +215,7 @@ def metrics(c,p,result,before,seconds):
     return row
 
 
-def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None):
+def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None,allow_batch_reduction=False):
     from .m7_3 import create, merge_results, verify_start
 
     if hooks is None:
@@ -234,7 +237,7 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None):
     with create(args,cfg,batch) as (c,ck,original,_):
         verify_start(c,ck,original)
         if args.resume:
-            progress=restore(c,last)
+            progress=restore(c,last,allow_batch_reduction=allow_batch_reduction)
             rewind(output/"train.csv","iteration",progress["adaptation"]+progress["joint"])
             rewind(output/"wm_validation.csv","iteration",progress["adaptation"]+progress["joint"])
             rewind(output/"evaluation.csv","iteration",progress["joint"])
@@ -246,6 +249,9 @@ def train(args,cfg,*,hooks=None,milestone=None,fixture_path=None):
             c.step(actor=False,audit=i in (0,cfg["warmup_steps"]-1))
         if c.reference_failures or c.physics_failures:
             raise FloatingPointError("正式预填出现 Reference 或物理异常，请检查第一条故障快照")
+        if args.resume and allow_batch_reduction:
+            snapshot(c,progress,last)
+            print(f"缩批断点已保存｜总 {progress['adaptation']+progress['joint']} 轮｜B{batch}",flush=True)
         # 预填和独立评估仍使用原检查；只在正式训练采集时隔离罕见的单环境故障。
         c.recover_single_nonfinite=True
         unit=cfg["utd_reference_envs"]/cfg["utd"]/batch
