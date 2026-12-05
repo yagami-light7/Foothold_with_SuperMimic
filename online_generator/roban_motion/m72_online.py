@@ -119,11 +119,10 @@ class RefinedTerrainGenerator(TerrainMotionGenerator):
         xy, z = xyz[:2], xyz[2]
         cap_xy, cap_z = self.solver.local_limits[:2], self.solver.local_limits[2]
         lo_z, hi_z = z_interval(previous[:, z], older[:, z], tick, self.root.z_limit, self.root.accel_limit)
-        # 先与原局部修正盒取交集，且不允许局部 IK 将 Root Z 推高到规划上界 cap 之上。
-        hi_cap = p[:, 2]+cap_z
+        # 先与原局部修正盒取交集；在保证时间连续区间非空的前提下，不允许局部 IK 将 Root Z 推高到规划上界 cap 之上。
+        lo_z, hi_z = torch.maximum(lo_z, p[:, 2]-cap_z), torch.minimum(hi_z, p[:, 2]+cap_z)
         if root_cap is not None:
-            hi_cap = torch.minimum(hi_cap, root_cap)
-        lo_z, hi_z = torch.maximum(lo_z, p[:, 2]-cap_z), torch.minimum(hi_z, hi_cap)
+            hi_z = torch.minimum(hi_z, torch.maximum(root_cap, lo_z))
         lo_d, hi_d = residual_interval(previous[:, xy]-old_target[:, xy], older[:, xy]-older_target[:, xy],
                                        tick, self.xy_limit, self.xy_accel_limit, cap_xy)
         lo = torch.cat((p[:, :2]+lo_d, lo_z[:, None]), -1)

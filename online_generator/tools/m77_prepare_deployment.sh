@@ -32,10 +32,10 @@ if checks_requested:
 elif not (manifest/"SHA256SUMS").is_file():
     raise ValueError("首次清单须用 manifest 生成关键资产清单")
 sources=[
-    (repo/"supermimic","repo/supermimic"),(repo/"configs","repo/configs"),
-    *((gen/name,f"repo/online_generator/{name}") for name in
+    (repo/"supermimic","MySupermimic/supermimic"),(repo/"configs","MySupermimic/configs"),
+    *((gen/name,f"MySupermimic/online_generator/{name}") for name in
       ("roban_motion","roban_newton_validation","configs","tools","pyproject.toml")),
-    (gen/"docs/deployment/m7.7_server_deployment.md","repo/online_generator/docs/deployment/m7.7_server_deployment.md"),
+    (gen/"docs/deployment/m7.7_server_deployment.md","MySupermimic/online_generator/docs/deployment/m7.7_server_deployment.md"),
     (legacy/"config.json","runtime/MySupermimic/outputs/m6_4/online_multidirectional/config.json"),
     (contract,"runtime/roban_task_contract.pt"),
     (peer/"assets/roban/usd","runtime/MySupermimic/assets/roban/usd"),
@@ -100,7 +100,7 @@ PY
     paths=()
     while IFS=$'\t' read -r source target bytes; do
       [[ "$source" != local_path ]] || continue
-      if [[ "${2:-}" == --assets-only && "$target" == repo/* ]]; then
+      if [[ "${2:-}" == --assets-only && "$target" == MySupermimic/* ]]; then
         continue
       fi
       slot="$stage/${#paths[@]}"

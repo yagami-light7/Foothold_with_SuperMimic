@@ -6,20 +6,26 @@ inside="${M77_IN_CONTAINER:-0}"
 host="${M77_SERVER_WORKSPACE:-/home/lpz/ljy/workspace}"
 workspace="${M77_CONTAINER_WORKSPACE:-/workspace/ljy}"
 container="${M77_CONTAINER:-MySuperMimic}"
-root="$workspace/repo/online_generator"
+repo_dir="${M77_REPO_DIR:-$workspace/MySupermimic}"
+root="$repo_dir/online_generator"
 mode="${1:?请选择 layout、topology、preflight、benchmark、start、status 或 finish}"
 shift
 variables=(TRAIN_GPU GENERATOR_GPU EVAL_GPU M77_GPU_AUTHORIZED M77_CPUSET M77_NUMA_NODE
            M77_BENCH_TAG M77_SWAN_PYTHON M77_HOST_SWAN_PYTHON M77_OUTPUT_DIR
-           M77_CONTAINER M77_SERVER_WORKSPACE M77_CONTAINER_WORKSPACE M77_PYTHON)
+           M77_CONTAINER M77_SERVER_WORKSPACE M77_CONTAINER_WORKSPACE M77_REPO_DIR M77_PYTHON)
 launch_tmux() {
-  local key command
+  local key command log_dir
   local context=()
   for key in "${variables[@]}"; do
     if [[ -v "$key" ]]; then context+=("$key=${!key}"); fi
   done
-  printf -v command '%q ' env "${context[@]}" bash "$here/m77_server_setup.sh" worker "$@"
-  exec tmux new-session -d -s roban-m77 "$command"
+  if command -v tmux >/dev/null 2>&1; then
+    printf -v command '%q ' env "${context[@]}" bash "$here/m77_server_setup.sh" worker "$@"
+    exec tmux new-session -d -s roban-m77 "$command"
+  fi
+  log_dir="${M77_OUTPUT_DIR:-$host/results/m7_7}"
+  mkdir -p "$log_dir"
+  exec setsid -f env "${context[@]}" bash "$here/m77_server_setup.sh" worker "$@" </dev/null >>"$log_dir/launcher.log" 2>&1
 }
 if [[ "$inside" != 1 ]]; then
   if [[ "$mode" == start ]]; then
@@ -62,7 +68,7 @@ export M77_IN_CONTAINER=1 M77_PYTHON="${M77_PYTHON:-/opt/isaaclab-venv/bin/pytho
 export M77_OUTPUT_DIR="${M77_OUTPUT_DIR:-$workspace/results/m7_7}"
 export M77_M76_OUTPUT="$workspace/runtime/m7_6"
 export M77_TASK_CONTRACT="$workspace/runtime/roban_task_contract.pt"
-export PYTHONPATH="$root:$workspace/repo"
+export PYTHONPATH="$root:$repo_dir"
 export SUPERMIMIC_ROBOT=roban ROBAN_REFERENCE_REVISION=F PYTHONDONTWRITEBYTECODE=1
 export MUJOCO_GL="${MUJOCO_GL:-egl}"
 export CUDA_CACHE_PATH="$workspace/cache/m77/cuda" WARP_CACHE_PATH="$workspace/cache/m77/warp"
@@ -79,13 +85,13 @@ link_asset() {
 }
 
 layout() {
-  mkdir -p "$out" "$CUDA_CACHE_PATH" "$WARP_CACHE_PATH" "$XDG_CACHE_HOME"
+  mkdir -p "$out" "$CUDA_CACHE_PATH" "$WARP_CACHE_PATH" "$XDG_CACHE_HOME" "$repo_dir/assets/roban" "$repo_dir/library"
   link_asset "$workspace/runtime/history" "$root/outputs"
-  link_asset "$workspace/runtime/PMT" "$workspace/repo/PMT"
-  link_asset "$workspace/runtime/MySupermimic" "$workspace/repo/MySupermimic"
-  link_asset "$workspace/repo/configs" "$workspace/runtime/MySupermimic/configs"
-  link_asset "$workspace/runtime/MySupermimic/assets" "$workspace/repo/assets"
-  link_asset "$workspace/runtime/MySupermimic/library" "$workspace/repo/library"
+  link_asset "$workspace/runtime/PMT" "$repo_dir/PMT"
+  link_asset "$workspace/runtime/MySupermimic" "$repo_dir/MySupermimic"
+  link_asset "$repo_dir/configs" "$workspace/runtime/MySupermimic/configs"
+  link_asset "$workspace/runtime/MySupermimic/assets/roban/usd" "$repo_dir/assets/roban/usd"
+  link_asset "$workspace/runtime/MySupermimic/library/model" "$repo_dir/library/model"
   [[ -w "$out" && -w "$HOME" && -r "$M77_TASK_CONTRACT" && -r "$M77_M76_OUTPUT/checkpoints/best_unified_final.pt" ]]
 }
 
@@ -98,8 +104,8 @@ on_gpu() {
     eval) gpu="${EVAL_GPU:-${TRAIN_GPU:-0}}" ;;
     *) return 2 ;;
   esac
-  [[ "${M77_GPU_AUTHORIZED:-0}" == 1 && "$gpu" =~ ^[0-3]$ ]] ||
-    { printf '请核对使用权限后显式设置 M77_GPU_AUTHORIZED=1，%s 仅可用物理 GPU 0–3\n' "$role" >&2; return 2; }
+  [[ "${M77_GPU_AUTHORIZED:-0}" == 1 && "$gpu" =~ ^[0-7]$ ]] ||
+    { printf '请核对使用权限后显式设置 M77_GPU_AUTHORIZED=1，%s 仅可用物理 GPU 0–7\n' "$role" >&2; return 2; }
   uuid="$(nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)"
   [[ "$uuid" == GPU-* ]]
   # 同卡周期评估继承训练进程已选的设备；其他设备仍独立检查。

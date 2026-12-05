@@ -34,6 +34,26 @@ def test_root_box_intersects_velocity_and_acceleration():
     assert lo[2]>hi[2]
 
 
+def test_root_cap_never_inverts_feasible_z_interval(cpu, device):
+    c=next(x for x in cases() if x.name=="step_down_03")
+    g=make_generator(cpu,[c],device,generator_type=RefinedTerrainGenerator)
+    g.reset(g.envs)
+    h=g.trajectory.read(g.envs,g.ring.head)
+    f=g.feet_history.read(g.envs,g.ring.head)
+    q0=h.solution.clone()
+    prev,older=q0.clone(),q0.clone()
+    zcol=g.fk.translate[2]
+    prev[:,zcol]=.75872073
+    older[:,zcol]=.75320099
+    p=prev[:,g.fk.translate].clone()
+    p[:,2]=.75920343
+    r=g.fk.tensor([[1.,0.,0.,0.]])
+    target=g._motion_target(f,p,r,q0,prev,older,q0,q0,g.fk.index([164]),torch.ones(1,dtype=torch.bool,device=g.fk.device),
+                            g.terrain_ids,root_cap=p[:,2])
+    assert bool((target.root_box[...,0]<=target.root_box[...,1]).all())
+    assert target.root_box[0,2,0].item()==pytest.approx(target.root_box[0,2,1].item())
+
+
 def test_refined_stair_and_slope_obey_actual_root_box(cpu, device):
     names=("uphill_5","step_up_03","step_down_03")
     selected=tuple(c for c in cases() if c.name in names)

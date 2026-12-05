@@ -54,3 +54,6 @@ events.out.tfevents.*
 assets/roban/usd/
 outputs/
 rubbish/
+# Server runtime symlinks created by online_generator/tools/m77_server_setup.sh
+/PMT
+/MySupermimic
