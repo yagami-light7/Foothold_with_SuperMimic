@@ -69,7 +69,8 @@ class GeneralizedRuntime(StairRuntime):
 
     def resume_catalogue(self):
         return (super().resume_catalogue(),self.heightmap.spec,self.terrain.contact_spec,
-                tuple((c.profile,c.root_margin) for c in self.surfaces),self.generator.root.height_look)
+                tuple((c.profile,c.root_margin) for c in self.surfaces),self.generator.root.height_look,
+                self.generator.root.reach_scale)
 
 
 def runtime(args,cfg,batch,motion,original,*,catalogue=None):

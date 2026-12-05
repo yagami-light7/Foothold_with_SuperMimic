@@ -182,13 +182,14 @@ class HybridIK:
         approaching = (knee < .24) & (gap > .30) & ((before-knee > .035) | (knee < .13) | (leg_gap > .60))
         return approaching.any(-1)
 
-    def _slew(self, q, prev, older):
+    def _slew(self, q, prev, older, *, continuous=False):
         cols = self.chains.columns.flatten()
         step = (q[:, cols]-prev[:, cols])/self.original.speed[cols]
         last = (prev[:, cols]-older[:, cols])/self.original.speed[cols]
         velocity = step.abs().amax(-1)
         bend = (step-last).abs().amax(-1)
-        return velocity+.8*bend, (velocity > .82) | (bend > 1.)
+        v_lim, b_lim = (.72, .35) if continuous else (.82, 1.)
+        return velocity+.8*bend, (velocity > v_lim) | (bend > b_lim)
 
     def fixed(self, target, previous, older, low, high, *, blend=0.):
         cfg, chains = self.settings, self.chains
@@ -351,6 +352,7 @@ class HybridIK:
                 with torch.profiler.record_function("m312.local"):
                     start = q[ids]
                     protect = None
+                    continuous_smooth = self.smooth_local and isinstance(target, ContinuousTerrainTarget)
                     if danger is not None and bool(danger[ids].any()):
                         protect = danger[ids]
                         legs = self.chains.columns
@@ -366,7 +368,7 @@ class HybridIK:
                     chosen &= ~self.branch_risk(candidate, local, previous[ids])
                 if self.smooth_local:
                     # 候选触及高速度或出现快速反向时，只重试这些行。更平顺的解也须完整通过原验收。
-                    score, severe = self._slew(candidate, previous[ids], older[ids])
+                    score, severe = self._slew(candidate, previous[ids], older[ids], continuous=continuous_smooth)
                     retry_rows = (chosen & severe & (age[ids] > 1)).nonzero(as_tuple=True)[0]
                     if len(retry_rows):
                         gidx = ids[retry_rows]

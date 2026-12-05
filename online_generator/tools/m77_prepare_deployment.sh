@@ -87,19 +87,42 @@ print(f"文件清单共 {len(rows)} 项，合计 {sum(int(r.rstrip().rsplit(chr(
 PY
     ;;
   dry-run|transfer)
+    if [[ $# -gt 2 || ( -n "${2:-}" && "$2" != --assets-only ) ]]; then
+      printf '用法：%s %s [--assets-only]\n' "${0##*/}" "$action" >&2
+      exit 2
+    fi
     mode=()
     [[ "$action" != dry-run ]] || mode+=(--dry-run)
+    # 用临时链接映射远端相对路径，交由 rsync 创建缺失的父目录。
+    # 目录入口用尾斜杠展开，模型内部的相对链接仍按归档模式传输。
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/m77-rsync.XXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    paths=()
     while IFS=$'\t' read -r source target bytes; do
       [[ "$source" != local_path ]] || continue
+      if [[ "${2:-}" == --assets-only && "$target" == repo/* ]]; then
+        continue
+      fi
+      slot="$stage/${#paths[@]}"
+      parent="$(dirname -- "$target")"
       if [[ -d "$source" ]]; then
-        rsync -avhP --mkpath "${mode[@]}" --exclude=__pycache__/ --exclude=.pytest_cache/ \
-          --exclude=.git/ --exclude=.venv/ --exclude=.aws/ --exclude=.ssh/ --exclude='*.pyc' \
-          "$source/" "$dest/$target/"
+        mkdir -p -- "$slot/$parent"
+        ln -s -- "$(realpath -e -- "$source")" "$slot/$target"
+        paths+=("$slot/./$target/")
       else
-        rsync -avhP --mkpath "${mode[@]}" "$source" "$dest/$target"
+        if [[ ! -f "$source" || "${source##*/}" != "${target##*/}" ]]; then
+          printf '迁移文件缺失或目标文件名不匹配：%s -> %s\n' "$source" "$target" >&2
+          exit 1
+        fi
+        mkdir -p -- "$(dirname -- "$slot/$parent")"
+        ln -s -- "$(realpath -e -- "$(dirname -- "$source")")" "$slot/$parent"
+        paths+=("$slot/./$target")
       fi
     done <"$manifest/resources.tsv"
-    rsync -avhP --mkpath "${mode[@]}" "$manifest/SHA256SUMS" "$dest/SHA256SUMS"
+    rsync -avhPR --no-implied-dirs "${mode[@]}" \
+      --exclude=__pycache__/ --exclude=.pytest_cache/ --exclude=.git/ \
+      --exclude=.venv/ --exclude=.aws/ --exclude=.ssh/ --exclude='*.pyc' \
+      "${paths[@]}" "$manifest/./SHA256SUMS" "${dest%/}/"
     ;;
   *) exit 2 ;;
 esac

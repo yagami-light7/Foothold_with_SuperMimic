@@ -271,6 +271,7 @@ class BatchedRoot:
         self.anchor_weight = smooth(1-x.abs()/lookahead)
         self.hip = fk.tensor(solver.raw.hip_offset)
         self.reach = fk.tensor(solver.raw.hip_ankle_reach)
+        self.reach_scale = 1.
         self.waist = fk.joint_names.index("waist_yaw_joint")
         self.z_limit, self.accel_limit = .6*DT, 12*DT**2
         self.set_height_lookahead(lookahead, refill)
@@ -353,7 +354,8 @@ class BatchedRoot:
         feet, feet_q = course.sole[:, current], course.sole_q[:, current]
         ankles = feet-qrot(feet_q, self.fk.sole_offset[None, None])
         xy = torch.linalg.vector_norm(ankles[..., :2]-hips[..., :2]-roots[:, :, None, :2], dim=-1)
-        cap = (ankles[..., 2]-hips[..., 2]+(self.reach.square()-xy.square()).clamp_min(0.).sqrt()).amin(-1)
+        reach = self.reach*self.reach_scale
+        cap = (ankles[..., 2]-hips[..., 2]+(reach.square()-xy.square()).clamp_min(0.).sqrt()).amin(-1)
         fixed = guide_p[:, -2:, 2]
         nominal = roots[..., 2].clone() if height_trace is not None else None
         target = torch.cat((fixed, roots[..., 2]), dim=-1)

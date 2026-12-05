@@ -39,8 +39,9 @@ class Course:
 
 
 class Generator(RefinedTerrainGenerator):
-    def __init__(self,*args,height_look=28,**kwargs):
+    def __init__(self,*args,height_look=28,reach_scale=.992,**kwargs):
         super().__init__(*args,**kwargs)
+        self.root.reach_scale=reach_scale
         if height_look != 28:
             self.root.set_height_lookahead(height_look,self.refill)
             if self.cache_goals:
@@ -195,14 +196,19 @@ def validate_set(args,cpu,items,horizon,*,check=True):
                 complete=(consumed==case.end and not failure and i not in rejections)
                 if check and complete:
                     diagnostics=validate_reference(robot,track,case,actual_root=True)
+                    dq=np.diff(track["joint_position"][:,1:13],axis=0)
+                    flips=(dq[:-1]*dq[1:]<0)&(np.abs(dq[:-1])>.015)&(np.abs(dq[1:])>.015)
+                    root_xy_step=float(np.linalg.norm(np.diff(track["root_position"][:,:2],axis=0),axis=-1).max(initial=0.))*1e3
+                    diagnostics.update(root_xy_step_mm=root_xy_step,leg_flip_frames=int(flips.any(-1).sum()))
                     info.update(diagnostics)
                     contact=track["contact"]
                     timing=all(contact[lift,side] and not contact[lift+1,side] and contact[touch,side] and
                                not contact[touch-1,side] for side,_,_,_,lift,touch in case.aims)
+                    smooth_ok=(diagnostics["a_joint"]<=750. and root_xy_step<=20.)
                     info["contact_timing_pass"]=int(timing)
-                    info["passed"]=int(diagnostics["kinematics"]==1 and timing and contact[-1].all())
+                    info["passed"]=int(diagnostics["kinematics"]==1 and timing and contact[-1].all() and smooth_ok)
                     if not info["passed"]:
-                        info["failure"]="INDEPENDENT_VALIDATION"
+                        info["failure"]="SMOOTHNESS" if (diagnostics["kinematics"]==1 and timing and contact[-1].all()) else "INDEPENDENT_VALIDATION"
                 else:
                     info["passed"]=int(complete)
                 notes[case.name]=info

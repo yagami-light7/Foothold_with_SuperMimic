@@ -16,6 +16,18 @@ def z_interval(previous, older, tick, velocity, acceleration):
     return lo, hi
 
 
+def residual_interval(previous, older, tick, velocity, acceleration, cap):
+    """约束 Root 水平偏置 (root - guide) 的速度与加速度，保证与 [-cap, cap] 交集非空。"""
+    prev = torch.minimum(torch.maximum(previous, -cap), cap)
+    v_lo = torch.maximum(prev-velocity, -cap)
+    v_hi = torch.minimum(prev+velocity, cap)
+    center = 2*prev-older
+    a_lo = torch.maximum(v_lo, center-acceleration)
+    a_hi = torch.minimum(v_hi, center+acceleration)
+    use_a = (tick > 1)[:, None] & (a_lo <= a_hi)
+    return torch.where(use_a, a_lo, v_lo), torch.where(use_a, a_hi, v_hi)
+
+
 class SwingCache:
     """按环境存储有限个足步的净空结果，任何旧键不匹配时按原 161 相位重算。"""
 
@@ -60,6 +72,9 @@ class RefinedTerrainGenerator(TerrainMotionGenerator):
     def __init__(self, *args, continuous=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.continuous = continuous
+        # 水平 Root 修正偏置（root_xy - guide_xy）的速度与加速度硬约束，消除 IK 级间切换的水平瞬移。
+        self.xy_limit = .25*.02
+        self.xy_accel_limit = 8.*.02**2
         if self.publish_terrain:
             self.swing_cache = SwingCache(self)
             self.sweep_graph = None
@@ -95,19 +110,27 @@ class RefinedTerrainGenerator(TerrainMotionGenerator):
         guide[:, -2:, 2] = history.solution[:, -2:, self.fk.translate[2]]
         return guide
 
-    def _motion_target(self, foot, p, r, posture, previous, older, old_target, older_target, tick, reach, terrain_ids):
+    def _motion_target(self, foot, p, r, posture, previous, older, old_target, older_target, tick, reach, terrain_ids,
+                       root_cap=None):
         if not self.continuous:
             return super()._motion_target(foot, p, r, posture, previous, older, old_target, older_target,
                                           tick, reach, terrain_ids)
-        z = self.fk.translate[2]
-        lo, hi = z_interval(previous[:, z], older[:, z], tick, self.root.z_limit, self.root.accel_limit)
-        # 先与原局部修正盒取交集，再为固定 Root 级选取可行的导向高度。
-        cap = self.solver.local_limits[2]
-        lo, hi = torch.maximum(lo, p[:, 2]-cap), torch.minimum(hi, p[:, 2]+cap)
-        root = p.clone()
-        root[:, 2] = torch.minimum(torch.maximum(root[:, 2], lo), hi)
+        xyz = self.fk.translate
+        xy, z = xyz[:2], xyz[2]
+        cap_xy, cap_z = self.solver.local_limits[:2], self.solver.local_limits[2]
+        lo_z, hi_z = z_interval(previous[:, z], older[:, z], tick, self.root.z_limit, self.root.accel_limit)
+        # 先与原局部修正盒取交集，且不允许局部 IK 将 Root Z 推高到规划上界 cap 之上。
+        hi_cap = p[:, 2]+cap_z
+        if root_cap is not None:
+            hi_cap = torch.minimum(hi_cap, root_cap)
+        lo_z, hi_z = torch.maximum(lo_z, p[:, 2]-cap_z), torch.minimum(hi_z, hi_cap)
+        lo_d, hi_d = residual_interval(previous[:, xy]-old_target[:, xy], older[:, xy]-older_target[:, xy],
+                                       tick, self.xy_limit, self.xy_accel_limit, cap_xy)
+        lo = torch.cat((p[:, :2]+lo_d, lo_z[:, None]), -1)
+        hi = torch.cat((p[:, :2]+hi_d, hi_z[:, None]), -1)
+        root = torch.minimum(torch.maximum(p, lo), hi)
         posture = posture.clone()
-        posture[:, z] = root[:, 2]
+        posture[:, xyz] = root
         target = super()._motion_target(foot, root, r, posture, previous, older, old_target, older_target,
                                         tick, reach, terrain_ids)
         return ContinuousTerrainTarget(*(getattr(target, key) for key in target.__dataclass_fields__),

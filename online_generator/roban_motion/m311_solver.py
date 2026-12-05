@@ -47,7 +47,7 @@ class TerrainTarget(BatchTarget):
 
 @dataclass(slots=True)
 class ContinuousTerrainTarget(TerrainTarget):
-    root_z_box: torch.Tensor
+    root_box: torch.Tensor
 
 
 def geometry_clearance(geometry, pose, target):
@@ -187,9 +187,9 @@ class BatchedSQP:
         fixed = target.posture[:, upper]
         low[:, upper], high[:, upper] = torch.maximum(low[:, upper], fixed), torch.minimum(high[:, upper], fixed)
         if isinstance(target, ContinuousTerrainTarget):
-            z = self.fk.solver_names.index("root_z")
-            low[:, z] = torch.maximum(low[:, z], target.root_z_box[:, 0])
-            high[:, z] = torch.minimum(high[:, z], target.root_z_box[:, 1])
+            xyz = self.fk.translate
+            low[:, xyz] = torch.maximum(low[:, xyz], target.root_box[..., 0])
+            high[:, xyz] = torch.minimum(high[:, xyz], target.root_box[..., 1])
         return low, high
 
     @staticmethod

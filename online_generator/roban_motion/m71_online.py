@@ -170,7 +170,9 @@ class TerrainMotionGenerator(TerrainTemporalGenerator):
     def _guide_history(self, history):
         return history.guide
 
-    def _motion_target(self, foot, p, r, posture, previous, older, old_target, older_target, tick, reach, terrain_ids):
+    def _motion_target(self, foot, p, r, posture, previous, older, old_target, older_target, tick, reach, terrain_ids,
+                       root_cap=None):
+        del root_cap
         return TerrainTarget(foot.sole, foot.sole_q, p, r, posture, (posture-old_target)/DT,
                              (posture-2*old_target+older_target)/DT**2, foot.contacts, reach, terrain_ids)
 
@@ -258,7 +260,7 @@ class TerrainMotionGenerator(TerrainTemporalGenerator):
             reach = plan.reachable[:, j]
             valid_input = requested & (foot_issue == 0) & reach
             target = self._motion_target(f, p, r, posture, previous, older, old_target, older_target,
-                                         tick, reach, terrain_ids)
+                                         tick, reach, terrain_ids, root_cap=trace["cap"][:, j])
             result = self.solver.solve_batch(previous, target, previous, older, tick, valid_input,
                                              previous_sole=previous_frame.foot_position,
                                              previous_contacts=previous_frame.contacts)
