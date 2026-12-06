@@ -159,13 +159,13 @@ def regression(ref,*,full):
 
 
 def run(args,cfg,*,actor_path=None,output_prefix="zero_shot",iteration=3000,full=False,
-        save_tracks=False,independent=False,mini=False):
+        save_tracks=False,independent=False,mini=False,entries_for=None,catalogue=None,capture_type=SubstepCapture):
     pars,motion,original=components(args.device,cfg)
     saved=initialization(cfg)["pi"] if actor_path is None else torch.load(actor_path,weights_only=True,map_location="cpu")
-    cpu,ref=runtime(args,cfg,args.batch,motion,original)
+    cpu,ref=runtime(args,cfg,args.batch,motion,original,catalogue=catalogue)
     actor=HeightPolicy(ref.task,pars,ref.heightmap).to(args.device).eval()
     actor.load_state_dict(saved)
-    entries=regression(ref,full=full)
+    entries=regression(ref,full=full) if entries_for is None else entries_for(ref)
     if mini:
         historical=next((i,e) for i,e in entries if e.name=="D2_step_down_03_1_R" and e.perturb)
         staircase=min(((i,e) for i,e in enumerate(ref.entries) if e.name.startswith("D6")),
@@ -173,7 +173,7 @@ def run(args,cfg,*,actor_path=None,output_prefix="zero_shot",iteration=3000,full
         entries=[historical,staircase]
     if independent:
         entries=[(i,replace(e,seed=(77203 if e.perturb else 77201))) for i,e in entries]
-    if not any(e.name.startswith("D6") for _,e in entries):
+    if not entries or (entries_for is None and not any(e.name.startswith("D6") for _,e in entries)):
         raise RuntimeError("没有已验收的连续楼梯可用于闭环回归")
     # 级数多的楼梯和长坡集中运行，配对编号仍取协议中的原顺序。
     lengths=ref.lengths.tolist()
@@ -205,7 +205,7 @@ def run(args,cfg,*,actor_path=None,output_prefix="zero_shot",iteration=3000,full
             print(f"全子步导出前后物理状态逐值一致｜{observation}｜踏面误差 {geometry:.3g} m",flush=True)
         for start in range(0,len(entries),sim.N):
             lanes,batch=zip(*picked[start:start+sim.N],strict=True)
-            capture=SubstepCapture(ctx,batch,expected,lanes)
+            capture=capture_type(ctx,batch,expected,lanes)
             rows.extend(_cycle_batch(ctx,iteration,list(batch),apply_perturbation,read_only_pose,capture=capture))
             tracks.update(capture.tracks)
             events.extend(capture.events)

@@ -1,0 +1,5 @@
+{
+  "experiment": "B",
+  "name": "b_history_balanced",
+  "terrain_probabilities": [0.15, 0.15, 0.40, 0.30]
+}

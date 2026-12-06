@@ -1,0 +1,20 @@
+{
+  "experiment": "A",
+  "name": "a_rollout_fixed",
+  "num_envs": 512,
+  "adaptation_iterations": 400,
+  "joint_iterations": 1500,
+  "pinned_joint": [100, 250, 500, 750, 1000, 1250, 1500],
+  "direction_stages": {
+    "up": [
+      {"height_cm": [2, 5], "depth_cm": [25, 40], "levels": [2, 3], "variable": false},
+      {"height_cm": [5, 7], "depth_cm": [25, 45], "levels": [2, 8], "variable": false},
+      {"height_cm": [7, 10], "depth_cm": [25, 45], "levels": [2, 8], "variable": false},
+      {"height_cm": [2, 5], "depth_cm": [25, 45], "levels": [4, 8], "variable": true}
+    ],
+    "down": [
+      {"height_cm": [2, 5], "depth_cm": [25, 40], "levels": [2, 3], "variable": false},
+      {"height_cm": [2, 3], "depth_cm": [25, 40], "levels": [4, 8], "variable": false}
+    ]
+  }
+}

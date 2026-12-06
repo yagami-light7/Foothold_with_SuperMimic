@@ -73,7 +73,9 @@ def chapter(writer,robot,scenario,track,tag,status,*,slow=False):
     root=poses["root_position"]
     begin,end=0,len(root)
     if slow:
-        tick=int(np.argmax(track["edge"].max(1))) if "edge" in track else min(len(root)//2,len(root)-1)
+        tick=track.get("focus_tick")
+        if tick is None:
+            tick=int(np.argmax(track["edge"].max(1))) if "edge" in track else min(len(root)//2,len(root)-1)
         begin,end=max(0,tick-18),min(len(root),tick+20)
     displayed=root[begin:end]
     side.camera.lookat[:]=(displayed.min(0)+displayed.max(0))/2+[0.,0.,-.30]
@@ -116,6 +118,16 @@ def chapter(writer,robot,scenario,track,tag,status,*,slow=False):
             if "edge" in track:
                 d.text((1280,797),f"Newton riser force peak: {track['edge'][i].max():.1f} N",font=fonts[2],fill="#eaf3f6")
                 d.text((1280,830),f"20 ms riser impulse: {track['impulse'][i].sum():.3f} N·s",font=fonts[2],fill="#d4e5ec")
+            if "physical_load" in track:
+                loads=track["physical_load"][i]
+                gaps=1000*track["clearance"][i]
+                actual=np.where(track["actual_tread"][i].max(-1)>10.,track["actual_tread"][i].argmax(-1),-1)
+                d.text((1280,862),f"Top force L {loads[0]:.1f} N / R {loads[1]:.1f} N | actual tread {actual[0]} / {actual[1]}",
+                       font=fonts[2],fill="#d4e5ec")
+                d.text((1280,891),f"Clearance L {gaps[0]:.1f} mm / R {gaps[1]:.1f} mm",font=fonts[2],fill="#d4e5ec")
+                phase=track["footstep_phase"][i]
+                d.text((1280,920),f"Footstep phase L {phase[0]:.2f} / R {phase[1]:.2f}",
+                       font=fonts[2],fill="#d4e5ec")
             d.text((31,990),"Cyan left sole / amber right sole | Larger translucent dot = planned footstep | Gold = riser edge",
                    font=fonts[2],fill="#d4e5ec")
             writer.write(np.asarray(image))

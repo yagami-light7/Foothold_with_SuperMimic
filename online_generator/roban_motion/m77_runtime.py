@@ -175,18 +175,19 @@ class Curriculum:
 
 
 @contextmanager
-def create(args,cfg,batch,*,smoke=False):
+def create(args,cfg,batch,*,smoke=False,course_type=Curriculum,learner_type=ContactLearner,collection_type=ContactCollection,
+           catalogue=None):
     torch.manual_seed(cfg["seed"]+int(smoke))
     pars,motion,original=components(args.device,cfg)
     saved=initialization(cfg)
     if smoke and batch==32:
         pars.wm_batch=pars.pi_batch=32
-    cpu,ref=runtime(args,cfg,batch,motion,original)
-    learner=ContactLearner(ref,saved,pars,cfg)
+    cpu,ref=runtime(args,cfg,batch,motion,original,catalogue=catalogue)
+    learner=learner_type(ref,saved,pars,cfg)
     timer=PhaseTiming(args.device)
     timer.on=False
     with simulation(args,cfg,batch,pars,motion,original,cpu,ref) as (sim,expected,geometry):
-        c=ContactCollection(sim,ref,learner,pars,timer,Curriculum(ref,cfg,smoke),
+        c=collection_type(sim,ref,learner,pars,timer,course_type(ref,cfg,smoke),
                             None if smoke else args.output/"first_fault.pt")
         c.expected_geometry=expected
         yield c,saved,original,geometry

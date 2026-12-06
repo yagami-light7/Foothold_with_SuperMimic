@@ -29,7 +29,7 @@ def table(path):
             yield from csv.DictReader(stream)
 
 
-def sync(output, mode, milestone="M7.3"):
+def sync(output, mode, milestone="M7.3", name=None):
     os.environ.pop("SWANLAB_PROJECT",None)
     import swanlab
 
@@ -37,11 +37,11 @@ def sync(output, mode, milestone="M7.3"):
     identity=path.read_text().strip() if path.exists() else uuid4().hex[:16]
     settings=swanlab.Settings(interactive=False,probe=swanlab.Settings.Probe(
         hardware=False,runtime=False,requirements=False,conda=False,git=False,swanlab=False,monitor=False))
-    run=swanlab.init(project="SuperMimic",name=f"Roban {milestone} Terrain-conditioned",id=identity,resume="allow",
+    run=swanlab.init(project="SuperMimic",name=name or f"Roban {milestone} Terrain-conditioned",id=identity,resume="allow",
         public=False,mode=mode,on_online_error="raise",log_dir=str(output/"swanlab"),settings=settings,
-        config={"robot":"Roban","source_joint":{"M7.3":6000,"M7.4":6000,"M7.6":5500,"M7.7":3000}.get(milestone),
-                "wm_input":141 if milestone in ("M7.5","M7.6","M7.7") else 109,"online_reference":1.,
-                "terrain_version":{"M7.3":1,"M7.4":2,"M7.5":3,"M7.6":4,"M7.7":5}[milestone]})
+        config={"robot":"Roban","source_joint":{"M7.3":6000,"M7.4":6000,"M7.6":5500,"M7.7":3000,"M7.7.1":3000}.get(milestone),
+                "wm_input":141 if milestone in ("M7.5","M7.6","M7.7","M7.7.1") else 109,"online_reference":1.,
+                "terrain_version":{"M7.3":1,"M7.4":2,"M7.5":3,"M7.6":4,"M7.7":5,"M7.7.1":5}[milestone]})
     path.write_text(identity+"\n")
     link=run.url if mode=="online" else ""
     print(f"SwanLab {mode}：{identity} {link}",flush=True)
@@ -77,7 +77,7 @@ def sync(output, mode, milestone="M7.3"):
                     "edge_peak_n","landing_z_rmse_mm","support_fraction","full_edge_peak_n","edge_impulse_ns")
                     if (values:=[float(r[k]) for r in rows if r.get(k)])}
                 average["touchdown_match"]=sum(int(r["matched"]) for r in rows)/max(1,sum(int(r["planned"]) for r in rows))
-                offset={"M7.6":200,"M7.7":400}.get(milestone,500)
+                offset={"M7.6":200,"M7.7":400,"M7.7.1":400}.get(milestone,500)
                 run.log(numbers(average,name),step=step+offset if step else 0)
                 sent_panels.add((name,step))
             if exitcode!="running":
@@ -92,6 +92,6 @@ if __name__=="__main__":
     parser=ArgumentParser(description=__doc__)
     parser.add_argument("output",type=Path)
     parser.add_argument("--mode",choices=("online","offline"),default="online")
-    parser.add_argument("--milestone",choices=("M7.3","M7.4","M7.5","M7.6","M7.7"),default="M7.3")
+    parser.add_argument("--milestone",choices=("M7.3","M7.4","M7.5","M7.6","M7.7","M7.7.1"),default="M7.3")
     args=parser.parse_args()
-    sync(args.output,args.mode,args.milestone)
+    sync(args.output,args.mode,args.milestone,args.name)

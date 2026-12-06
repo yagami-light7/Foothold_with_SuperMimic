@@ -173,7 +173,8 @@ def evaluation_worker(args,cfg):
     args.result.write_text(json.dumps(rows,default=lambda value:value.item()))
 
 
-def periodic_evaluation(args,c,iteration,*,full,module="roban_motion.m7_4",receive=None,entries=None,worker_prefix=()):
+def periodic_evaluation(args,c,iteration,*,full,module="roban_motion.m7_4",receive=None,entries=None,
+                        worker_prefix=(),worker_options=(),batch_sizes=(32,16,8),preserve_rollout=False):
     # 释放训练缓存，让独立的小批量 Newton 进程只加载待测 Actor。
     device=c.sim.device
     torch.cuda.synchronize(device)
@@ -184,9 +185,10 @@ def periodic_evaluation(args,c,iteration,*,full,module="roban_motion.m7_4",recei
         torch.save({k:v.detach().cpu() for k,v in c.learner.pi.state_dict().items()},actor)
         command=[*worker_prefix,sys.executable,"-u","-m",module,"eval-worker","--output",str(args.output),
                  "--device",str(device),"--actor",str(actor),"--result",str(result),"--iteration",str(iteration)]
+        command.extend(worker_options)
         if full:
             command.append("--full")
-        for batch in (32,16,8):
+        for batch in batch_sizes:
             free,total=torch.cuda.mem_get_info(device)
             print(f"J{iteration} 周期评估｜{len(entries)} 项｜B{batch}｜训练卡当前空闲显存 {free//2**20}/{total//2**20} MiB",
                   flush=True)
@@ -195,7 +197,7 @@ def periodic_evaluation(args,c,iteration,*,full,module="roban_motion.m7_4",recei
                 if worker.stderr:
                     print(worker.stderr,end="",file=sys.stderr,flush=True)
                 break
-            if batch==8 or "out of memory" not in worker.stderr.lower():
+            if batch==batch_sizes[-1] or "out of memory" not in worker.stderr.lower():
                 print(worker.stderr,end="",file=sys.stderr,flush=True)
                 worker.check_returncode()
             print(f"J{iteration} 的 B{batch} 评估显存不足，缩小批量后重跑完整评估",flush=True)
@@ -204,7 +206,9 @@ def periodic_evaluation(args,c,iteration,*,full,module="roban_motion.m7_4",recei
             raise RuntimeError("周期评估未按冻结协议返回完整试次")
         if receive is not None:
             receive(result.parent,rows)
-    c.reset(c.ref.generator.envs)
+    # 历史调用沿用原行为。M7.7.1 用独立评估进程并核对训练现场连续性。
+    if not preserve_rollout:
+        c.reset(c.ref.generator.envs)
     print(f"J{iteration} 周期评估完成｜{len(rows)} 项｜B{batch}",flush=True)
     return rows
 

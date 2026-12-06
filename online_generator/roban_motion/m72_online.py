@@ -122,6 +122,9 @@ class RefinedTerrainGenerator(TerrainMotionGenerator):
         # 先与原局部修正盒取交集；在保证时间连续区间非空的前提下，不允许局部 IK 将 Root Z 推高到规划上界 cap 之上。
         lo_z, hi_z = torch.maximum(lo_z, p[:, 2]-cap_z), torch.minimum(hi_z, p[:, 2]+cap_z)
         if root_cap is not None:
+            observe_cap = getattr(self, "observe_root_cap", None)
+            if observe_cap is not None:
+                observe_cap((lo_z-root_cap).clamp_min(0.))
             hi_z = torch.minimum(hi_z, torch.maximum(root_cap, lo_z))
         lo_d, hi_d = residual_interval(previous[:, xy]-old_target[:, xy], older[:, xy]-older_target[:, xy],
                                        tick, self.xy_limit, self.xy_accel_limit, cap_xy)

@@ -1,0 +1,6 @@
+{
+  "experiment": "C",
+  "name": "c_history_balanced_low_lr",
+  "terrain_probabilities": [0.15, 0.15, 0.40, 0.30],
+  "actor_lr": 0.00001
+}
