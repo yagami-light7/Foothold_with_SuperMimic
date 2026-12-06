@@ -216,6 +216,9 @@ def capture_training(c):
 
     sim,ref,replay=c.sim,c.ref,c.replay
     g=ref.generator
+    ready=g.ensure_future()
+    if not bool(ready.all()):
+        raise FloatingPointError(f"评估前未来窗未通过，{g.failures()[:8]}")
     tick=sim.ep_step
     ticket=ref.provider.issue(tick)
     obs=ticket.sample(tick[:,None]+tick.new_tensor((0,16,26)),("landing_goal","phase","contact","foot_R"))
