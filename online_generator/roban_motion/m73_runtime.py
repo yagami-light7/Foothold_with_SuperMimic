@@ -425,10 +425,11 @@ class Collection:
                              episode=ticket.episode,**fields))
         observer = getattr(self, "rollout_observer", None)
         if observer is not None:
-            observer.transition(ticket,clock,valid,dict(natural_completion=end&valid,fall=fall,
-                time_limit=timeout&valid&~((g.envs==0)&force_reset),
-                manual_reset=timeout&valid&((g.envs==0)&force_reset),
-                reference_fault=good&~valid,physics_fault=~good))
+            with timing.phase("coverage"):
+                observer.transition(ticket,clock,valid,dict(natural_completion=end&valid,fall=fall,
+                    time_limit=timeout&valid&~((g.envs==0)&force_reset),
+                    manual_reset=timeout&valid&((g.envs==0)&force_reset),
+                    reference_fault=good&~valid,physics_fault=~good))
         with timing.phase("normalizer"), ref.terrain.bind(terrain[valid]):
             wm = self.learner.wm
             count = int(valid.sum())
