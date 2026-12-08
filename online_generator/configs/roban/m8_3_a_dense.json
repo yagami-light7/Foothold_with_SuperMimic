@@ -1,0 +1,71 @@
+{
+  "group": "A_dense",
+  "description": "M8.3 Group A: 无地形 Actor + Dense 41x31x2 Heightmap CNN WM（取消历史 8 维局部地形特征，完整 16 步 BPTT）",
+  "seed": 183,
+  "wm_type": "dense",
+  "gradient_cut": false,
+  "source_checkpoint": "outputs/m7_6/checkpoints/best_unified_final.pt",
+  "m82_config": "configs/roban/m8_2.json",
+  "cylinder_pool": {
+    "capacity": 16,
+    "bptt_protect_steps": 24,
+    "eval32_protect_steps": 40,
+    "spatial_protect_radius_m": 0.90,
+    "cylinder_height_m": 0.50,
+    "parked_z_m": -10.0,
+    "safety_floor_z_m": -2.0
+  },
+  "contact_head": {
+    "force_threshold_n": 10.0,
+    "lambda_contact": 0.25,
+    "include_partial_support_positive": true
+  },
+  "gradient_cut_cfg": {
+    "enabled": false,
+    "height_diff_threshold_m": 0.03,
+    "smoothing_scale_m": 0.01,
+    "event_threshold": 0.30,
+    "cut_before_transition": true
+  },
+  "wm_pretrain": {
+    "collect_envs": 64,
+    "collect_steps": 320,
+    "val_episode_fraction": 0.20,
+    "wm_window": 4,
+    "batch_size": 256,
+    "updates": 800,
+    "lr": 0.0003,
+    "eval_horizons": [1, 4, 8, 16, 32]
+  },
+  "training": {
+    "num_envs": 128,
+    "server_num_envs": 256,
+    "buffer_steps": 256,
+    "warmup_steps": 48,
+    "wm_window": 4,
+    "horizon": 16,
+    "wm_batch": 256,
+    "wm_batches": 4,
+    "pi_batch": 256,
+    "critic_epochs": 4,
+    "critic_minibatches": 4,
+    "gamma": 0.99,
+    "lam": 0.95,
+    "actor_bootstrap_beta": 1.0,
+    "wm_lr": 0.0002,
+    "critic_lr": 0.0002,
+    "actor_lr": 0.00002,
+    "lr_decay_iters": 2000,
+    "utd": 0.4,
+    "utd_reference_envs": 256,
+    "local_joint_iters": 160,
+    "server_joint_iters": 3000,
+    "eval_every": 40,
+    "checkpoint_every": 80,
+    "action_noise_explore": 0.08
+  },
+  "curriculum_transitions": {
+    "stage_1_end": 80000,
+    "stage_2_end": 200000
+  }
+}
