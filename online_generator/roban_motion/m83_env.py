@@ -798,7 +798,7 @@ def run_holdout_evaluation(
 
                 env.sim.a_prev2.copy_(env.sim.a_prev)
                 env.sim.a_prev.copy_(action)
-                env.ep_step += 1
+                env.ep_step += alive.long()
                 env.sim.ep_step.copy_(env.ep_step)
                 env.sim.f.copy_(env.ep_step)
                 st_a = env._sim_state()
@@ -866,10 +866,13 @@ def run_holdout_evaluation(
                 prev_real_c.copy_(sub_real)
                 prev_fp.copy_(fp_a)
 
-                # 推进生成器并执行修复后的跌落判定
+                # 推进生成器并执行修复后的跌落判定（同步 ep_step 与参考时钟，避免已跌倒环境时钟漂移）
                 env.pmg.pool.update_lifecycle(g.envs, g.ring.head, protect_frames=g.protect, actual_contact_slots=sub_slot, root_xy=st_a[0][:, :2])
                 ready = env.pmg.step(alive, actual_contact_slots=sub_slot)
                 rf = alive & ((~ready) | (g.motion_failure != 0))
+                env.ep_step.copy_(g.ring.head)
+                env.sim.ep_step.copy_(env.ep_step)
+                env.sim.f.copy_(env.ep_step)
                 t_info = env.termination.evaluate(
                     env.pmg.pool, st_a[0], st_a[1],
                     floor_force=sub_floor, reference_fault=rf,

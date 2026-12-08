@@ -111,7 +111,7 @@ def render_m83_figures(out_dir: Path):
             axes[1, 1].plot(tx, [float(r["mean_effective_horizon"]) for r in rows], lw=1.8, color=col, label=lbl)
         axes[0, 0].set_title("Mean Step Reward vs Valid Transitions", fontweight="bold"); axes[0, 0].set_ylabel("Reward")
         axes[0, 1].set_title("World Model Dual-Head Loss", fontweight="bold"); axes[0, 1].set_ylabel("WM Loss")
-        axes[1, 0].set_title("Actor BPTT Gradient Norm", fontweight="bold"); axes[1, 0].set_ylabel("Grad Norm")
+        axes[1, 0].set_title("Actor BPTT Gradient Norm (Log Scale)", fontweight="bold"); axes[1, 0].set_ylabel("Grad Norm"); axes[1, 0].set_yscale("log")
         axes[1, 1].set_title("Mean Effective BPTT Horizon (H_max=16)", fontweight="bold"); axes[1, 1].set_ylabel("Steps"); axes[1, 1].set_ylim(0, 17.5)
         for ax in axes.flat:
             ax.set_xlabel("Valid Real Transitions (×10³)"); ax.grid(ls="--", alpha=0.35); ax.legend(fontsize=8.5)
@@ -125,23 +125,39 @@ def render_m83_figures(out_dir: Path):
     bench = [r for r in _read_csv(out_dir / "benchmarks/abc_timing_breakdown.csv") if r.get("status") == "OK"]
     if ev_sum or bench:
         if ev_sum:
-            fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.4), dpi=160)
+            fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.5), dpi=160)
             names = [GROUP_LABELS.get(r["group"], r["group"]) for r in ev_sum]
             x = np.arange(len(names))
             cols = [GROUP_COLORS.get(r["group"], "#64748b") for r in ev_sum]
             strict = [float(r["strict_footstep_rate"]) * 100.0 for r in ev_sum]
             falls = [float(r["episode_fall_rate"]) * 100.0 for r in ev_sum]
-            axes[0].bar(x, strict, color=cols, width=0.52)
-            for i, v in enumerate(strict):
-                axes[0].text(i, v + 2, f"{v:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
-            axes[0].set_xticks(x); axes[0].set_xticklabels(names, rotation=15, ha="right", fontsize=8)
-            axes[0].set_ylabel("Strict Footstep Rate (%)"); axes[0].set_ylim(0, 115); axes[0].set_title("Holdout Strict Footstep Success", fontweight="bold")
+            surv_steps = [float(r["mean_survived_steps"]) for r in ev_sum]
+            covs = [float(r["support_coverage"]) * 100.0 for r in ev_sum]
+            if max(strict) > 0.0:
+                axes[0].bar(x, strict, color=cols, width=0.52)
+                for i, v in enumerate(strict):
+                    axes[0].text(i, v + 2, f"{v:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+                axes[0].set_ylabel("Strict Footstep Rate (%)"); axes[0].set_ylim(0, 115); axes[0].set_title("Holdout Strict Footstep Success", fontweight="bold")
 
-            axes[1].bar(x, falls, color=cols, width=0.52)
-            for i, v in enumerate(falls):
-                axes[1].text(i, v + 2, f"{v:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+                axes[1].bar(x, falls, color=cols, width=0.52)
+                for i, v in enumerate(falls):
+                    axes[1].text(i, v + 2, f"{v:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+                axes[1].set_ylabel("Episode Fall Rate (%)"); axes[1].set_ylim(0, 115); axes[1].set_title("Holdout Episode Fall Rate", fontweight="bold")
+            else:
+                # 160-iter 本地小预算阶段全部未完成整序列（Strict=0%, Fall=100%），展示更具区分度的生存步数与支撑覆盖率
+                axes[0].bar(x, surv_steps, color=cols, width=0.52)
+                for i, v in enumerate(surv_steps):
+                    axes[0].text(i, v + 1.5, f"{v:.1f}", ha="center", fontsize=8.5, fontweight="bold")
+                axes[0].set_ylabel("Mean Survived Steps (max=240)"); axes[0].set_ylim(0, max(surv_steps) * 1.25 + 5)
+                axes[0].set_title("Holdout Survival Steps (Strict=0%, Fall=100%)", fontweight="bold", fontsize=10)
+
+                axes[1].bar(x, covs, color=cols, width=0.52)
+                for i, v in enumerate(covs):
+                    axes[1].text(i, v + 1.8, f"{v:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+                axes[1].set_ylabel("Mean Support Coverage (%)"); axes[1].set_ylim(0, 112)
+                axes[1].set_title("Holdout Sole Support Coverage", fontweight="bold", fontsize=10)
+            axes[0].set_xticks(x); axes[0].set_xticklabels(names, rotation=15, ha="right", fontsize=8)
             axes[1].set_xticks(x); axes[1].set_xticklabels(names, rotation=15, ha="right", fontsize=8)
-            axes[1].set_ylabel("Episode Fall Rate (%)"); axes[1].set_ylim(0, 115); axes[1].set_title("Holdout Episode Fall Rate", fontweight="bold")
 
             if bench:
                 batches = sorted({int(r["batch"]) for r in bench})
@@ -197,6 +213,8 @@ def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str,
     fonts = _fonts()
     v_path = out_dir / "videos/abc_comparison.mp4"
     v_path.parent.mkdir(parents=True, exist_ok=True)
+    if v_path.is_file():
+        v_path.unlink()
 
     panel_w, panel_h = 612, 860
     scene = _make_clean_mujoco_scene(robot, 128.0, (panel_w, panel_h), distance=2.25, elevation=-24.0)
@@ -205,38 +223,48 @@ def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str,
 
     with VideoWriter(v_path, W, H, FPS) as writer:
         for sc_idx, sc_title in sc_list:
-            n_frames = min(media_tracks[g]["root_pos"].shape[0] for g in avail)
-            for i in range(0, min(n_frames, 200), 2):
+            # 取三组中最长有效帧数，已跌倒的组定格在末帧并显式标注，避免短命组截断其它组的完整演示
+            n_frames = max(media_tracks[g]["root_pos"].shape[0] for g in avail)
+            step_stride = 1 if n_frames <= 80 else 2
+            repeat_n = 2 if n_frames <= 80 else 1
+            for i in range(0, min(n_frames, 200), step_stride):
                 img = Image.new("RGB", (W, H), "#0f172a")
                 draw = ImageDraw.Draw(img)
                 draw.text((28, 16), f"M8.3 Paired A / B / C Holdout Comparison | {sc_title}", font=fonts[0], fill="#f8fafc")
-                draw.text((28, 56), f"Same Initial State, Same Random Seed (83099), Same Cylinders, Same Camera | t = {i * DT:.2f}s", font=fonts[2], fill="#94a3b8")
+                draw.text((28, 56), f"Same Initial State, Same Random Seed (83099), Same Cylinders, Same Camera | t = {i * DT:.2f}s (step {i+1}/{n_frames})", font=fonts[2], fill="#94a3b8")
 
                 for col_i, g in enumerate(avail):
                     d = media_tracks[g]
+                    g_len = d["root_pos"].shape[0]
+                    gi = min(i, g_len - 1)
+                    ended = i >= g_len
                     x0 = 24 + col_i * (panel_w + 18)
                     poses = dict(
                         root_position=d["root_pos"][:, sc_idx],
                         root_quaternion=d["root_quat"][:, sc_idx],
                         joint_position=d["joint_pos"][:, sc_idx],
                     )
-                    center = poses["root_position"][i]
+                    center = poses["root_position"][gi]
                     scene.camera.lookat[:] = center + np.array([0.12, 0.0, -0.25])
-                    deco = lambda v, dd=d, idx=i, si=sc_idx: _decorate_cylinders(
+                    deco = lambda v, dd=d, idx=gi, si=sc_idx: _decorate_cylinders(
                         v, dd["cyl_cx"][idx, si], dd["cyl_cy"][idx, si], dd["cyl_tz"][idx, si],
                         dd["cyl_bz"][idx, si], dd["cyl_r"][idx, si], dd["cyl_act"][idx, si],
                         dd["cyl_st"][idx, si], sole=dd["foot_pos"][idx, si],
                     )
-                    frame_rgb = _draw(scene, poses, i, (), shadows=True, decorate=deco, follow=False)
+                    frame_rgb = _draw(scene, poses, gi, (), shadows=True, decorate=deco, follow=False)
                     img.paste(Image.fromarray(frame_rgb), (x0, 130))
                     # 顶部标签栏
-                    draw.rectangle([x0, 92, x0 + panel_w, 128], fill=GROUP_COLORS[g])
-                    tf = d["top_force"][i, sc_idx]
-                    rc = d["real_contact"][i, sc_idx]
-                    draw.text((x0 + 10, 98), f"{GROUP_LABELS[g]} | Contact L={int(rc[0])} R={int(rc[1])} | F=({tf[0]:.0f},{tf[1]:.0f})N", font=fonts[3], fill="#ffffff")
+                    hdr_col = "#991b1b" if ended else GROUP_COLORS[g]
+                    draw.rectangle([x0, 92, x0 + panel_w, 128], fill=hdr_col)
+                    tf = d["top_force"][gi, sc_idx]
+                    rc = d["real_contact"][gi, sc_idx]
+                    suffix = f" [ENDED @{g_len}]" if ended else f" | F=({tf[0]:.0f},{tf[1]:.0f})N"
+                    draw.text((x0 + 10, 98), f"{GROUP_LABELS[g]} | C=({int(rc[0])},{int(rc[1])}){suffix}", font=fonts[3], fill="#ffffff")
                     # 底部状态条
-                    draw.text((x0 + 8, 1002), f"Root Z={center[2]:.2f}m | X={center[0]:.2f}m", font=fonts[2], fill="#cbd5e1")
-                writer.write(np.asarray(img))
+                    draw.text((x0 + 8, 1002), f"Root Z={center[2]:.2f}m | X={center[0]:.2f}m | Step {gi+1}/{g_len}", font=fonts[2], fill="#cbd5e1")
+                arr = np.asarray(img)
+                for _ in range(repeat_n):
+                    writer.write(arr)
     scene.renderer.close()
 
 
@@ -258,6 +286,8 @@ def render_video_wm_comparison(out_dir: Path):
     fonts = _fonts()
     v_path = out_dir / "videos/wm_gt_vs_pred_contact.mp4"
     v_path.parent.mkdir(parents=True, exist_ok=True)
+    if v_path.is_file():
+        v_path.unlink()
     scene = _make_clean_mujoco_scene(robot, 126.0, (580, 620), distance=2.1, elevation=-22.0)
 
     T = raw["A_dense/pred_root_pos"].shape[0]
@@ -322,10 +352,14 @@ def render_video_wm_comparison(out_dir: Path):
 # =============================================================================
 
 def render_video_gradient_cut(out_dir: Path, cfg: dict[str, Any], m82_cfg: dict[str, Any], media_tracks: dict[str, dict[str, np.ndarray]], device: str):
-    key = "C_sparse_cut" if "C_sparse_cut" in media_tracks else next(iter(media_tracks), None)
-    if key is None:
+    # 优先选轨迹足够长（>=25步）的 Sparse 策略以完整展示步态周期内 Root/Sole Grid 与 Cut 事件演化
+    candidates = [g for g in ("C_sparse_cut", "B_sparse", "A_dense") if g in media_tracks]
+    if not candidates:
         return
-    print("[M8.3 MEDIA 3/3] 渲染 gradient_cut_and_grids.mp4...", flush=True)
+    key = max(candidates, key=lambda g: media_tracks[g]["root_pos"].shape[0])
+    if "C_sparse_cut" in media_tracks and media_tracks["C_sparse_cut"]["root_pos"].shape[0] >= 25:
+        key = "C_sparse_cut"
+    print(f"[M8.3 MEDIA 3/3] 渲染 gradient_cut_and_grids.mp4 (轨迹来源={key})...", flush=True)
     d = media_tracks[key]
     sc_idx = 3  # holdout_random_height（含高低圆柱边缘与潜在悬空触地）
     n = min(140, d["root_pos"].shape[0])
@@ -334,6 +368,8 @@ def render_video_gradient_cut(out_dir: Path, cfg: dict[str, Any], m82_cfg: dict[
     fonts = _fonts()
     v_path = out_dir / "videos/gradient_cut_and_grids.mp4"
     v_path.parent.mkdir(parents=True, exist_ok=True)
+    if v_path.is_file():
+        v_path.unlink()
     scene = _make_clean_mujoco_scene(robot, 130.0, (920, 620), distance=2.1, elevation=-26.0)
 
     # 逐帧计算 Root Grid、Sole Grid、Unsupported Share 与 Contact-event Cut 得分
@@ -376,7 +412,9 @@ def render_video_gradient_cut(out_dir: Path, cfg: dict[str, Any], m82_cfg: dict[
     poses = dict(root_position=d["root_pos"][:, sc_idx], root_quaternion=d["root_quat"][:, sc_idx], joint_position=d["joint_pos"][:, sc_idx])
 
     with VideoWriter(v_path, W, H, FPS) as writer:
-        for i in range(0, n - 1, 2):
+        stride = 1 if n <= 75 else 2
+        rep = 2 if n <= 75 else 1
+        for i in range(0, n - 1, stride):
             # 计算以当前帧为起点的 16 步 BPTT 窗口是否触发截断及有效 Horizon
             win_ev = ev_np[i : min(i + 16, n - 1)]
             trig = bool(win_ev.any())
@@ -438,7 +476,9 @@ def render_video_gradient_cut(out_dir: Path, cfg: dict[str, Any], m82_cfg: dict[
             draw.text((24, 786), "• Cut boundary placed BEFORE unreliable transition k* (at state s_k*)", font=fonts[2], fill="#cbd5e1")
             draw.text((24, 822), "• Rewards j >= k* masked out — zero unreliable contact dynamics gradient", font=fonts[2], fill="#cbd5e1")
             draw.text((24, 858), "• Frozen Critic(s_k*) provides continuing Value-to-State bootstrap gradient", font=fonts[2], fill="#cbd5e1")
-            writer.write(np.asarray(img))
+            arr = np.asarray(img)
+            for _ in range(rep):
+                writer.write(arr)
     scene.renderer.close()
 
 

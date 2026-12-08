@@ -1108,8 +1108,15 @@ def run_evaluation_and_media(out_dir: Path, device: str, *, render_media: bool =
     for group in ("A_dense", "B_sparse", "C_sparse_cut"):
         ckpt_p = out_dir / "training" / group / "final_checkpoint.pt"
         if ckpt_p.is_file():
+            ck = torch.load(ckpt_p, map_location=dev, weights_only=False)
+            print(
+                f"  [CKPT {group}] iters={ck.get('iters')} trans={ck.get('valid_transitions')} wall={ck.get('wall_s')}s "
+                f"gpu_util={ck.get('gpu_util_avg_pct')}% vram={ck.get('vram_peak_mib')}MiB | "
+                f"curriculum={ck.get('curriculum_actual')} | pool={ck.get('protection_metrics')}",
+                flush=True,
+            )
             a, _, _ = load_shared_actor_and_critic(cfg_a, original, pars, dev)
-            a.load_state_dict(torch.load(ckpt_p, map_location=dev, weights_only=False)["pi"], strict=True)
+            a.load_state_dict(ck["pi"], strict=True)
             actors[group] = a
 
     print(f"[EVAL] 在 7 组未参与训练的 Holdout 圆柱场景上评估 {list(actors.keys())}...", flush=True)
