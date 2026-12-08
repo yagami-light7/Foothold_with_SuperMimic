@@ -313,9 +313,8 @@ class HybridIK:
             state = (state[0], state[1] & ~((age > 0) & self.branch_risk(q, target, previous)), *state[2:])
         return q, it, state, eligible, finite, box, low, high
 
-    @torch.no_grad()
-    def solve_batch(self, guess, target, previous, older, age, active_mask, *, previous_sole=None,
-                    previous_contacts=None):
+    def fixed_with_retry(self, guess, target, previous, older, age, active_mask, previous_sole, previous_contacts):
+        """共享原固定根验收和先验混合重试；后续求解器按失败掩码分流。"""
         with torch.profiler.record_function("m312.fixed"):
             q, it, state, eligible, finite, box, low, high = self.fast_stage(
                 guess, target, previous, older, age, active_mask, previous_sole, previous_contacts)
@@ -336,6 +335,13 @@ class HybridIK:
                     q[ids] = choose(take, fixed_q, q[ids])
                     it[ids] += added
                     self.branch_counts += torch.stack((danger[ids].sum(), retry.sum(), take.sum()))
+        return q, it, state, eligible, finite, box, low, high, danger
+
+    @torch.no_grad()
+    def solve_batch(self, guess, target, previous, older, age, active_mask, *, previous_sole=None,
+                    previous_contacts=None):
+        q, it, state, eligible, finite, box, low, high, danger = self.fixed_with_retry(
+            guess, target, previous, older, age, active_mask, previous_sole, previous_contacts)
         fixed_success = state[1].clone()
         level = fixed_success.long()
         local_success = torch.zeros_like(fixed_success)

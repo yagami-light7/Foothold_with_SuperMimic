@@ -73,11 +73,11 @@ class GeneralizedRuntime(StairRuntime):
                 self.generator.root.reach_scale)
 
 
-def runtime(args,cfg,batch,motion,original,*,catalogue=None):
+def runtime(args,cfg,batch,motion,original,*,catalogue=None,generator_type=Generator,stair_source=None):
     data=json.loads((args.output/"preflight/feasible_domain.json").read_text()) if catalogue is None else catalogue
     if data["version"]!=GeneralizedRuntime.terrain_version:
         raise ValueError("联合可行域目录版本不兼容")
-    terrain,groups,entries,meta=recipe(BASE)
+    terrain,groups,entries,meta=recipe(BASE if stair_source is None else stair_source)
     domains=[deserialize(item) for item in data["accepted"]]
     for item in domains:
         tid=len(terrain)
@@ -89,7 +89,7 @@ def runtime(args,cfg,batch,motion,original,*,catalogue=None):
         entries.extend(episodes)
         meta.extend([item]*len(episodes))
 
-    class PlannedGenerator(Generator):
+    class PlannedGenerator(generator_type):
         def __init__(self,*a,**kw):
             super().__init__(*a,height_look=data["height_look"],**kw)
 
