@@ -1,0 +1,82 @@
+{
+  "seed": 8201,
+  "robot": {
+    "sole_x_bounds_m": [-0.055, 0.150],
+    "sole_y_bounds_m": [-0.040, 0.040],
+    "sole_center_offset_xy_m": [0.0475, 0.0],
+    "sole_circumradius_m": 0.1101,
+    "stance_width_m": 0.24,
+    "foot_clearance_m": 0.003
+  },
+  "sampler": {
+    "step_length_m": [0.15, 0.25],
+    "step_frequency_hz": [0.60, 1.00],
+    "relative_step_height_m": [-0.05, 0.05],
+    "foot_yaw_deg": [-10.0, 10.0],
+    "turn_yaw_rate_rad_s": [-0.20, 0.20],
+    "cylinder_radius_m": [0.130, 0.185],
+    "min_edge_margin_m": 0.015,
+    "min_cylinder_gap_m": 0.005,
+    "max_cumulative_height_m": 0.60,
+    "min_cumulative_height_m": -0.60,
+    "max_3d_swing_disp_m": 0.52,
+    "max_stance_x_span_m": 0.42,
+    "min_stance_y_gap_m": 0.195,
+    "max_resamples_per_step": 16
+  },
+  "cylinder_pool": {
+    "capacity": 12,
+    "start_platform_radius_m": 0.26,
+    "cylinder_height_m": 0.40,
+    "safety_floor_z_m": -2.0,
+    "parked_z_m": -10.0,
+    "contact_top_nz_min": 0.85,
+    "contact_side_nxy_min": 0.70,
+    "contact_force_threshold_n": 10.0
+  },
+  "dense_heightmap": {
+    "forward_m": [-0.25, 0.55],
+    "lateral_m": [-0.30, 0.30],
+    "resolution_m": 0.02,
+    "nominal_root_z_m": 0.7697,
+    "height_clip_m": 0.30
+  },
+  "sparse_terrain": {
+    "root_grid_x_m": [-0.25, 0.65],
+    "root_grid_nx": 7,
+    "root_grid_y_m": [-0.30, 0.30],
+    "root_grid_ny": 5,
+    "sole_grid_x_m": [-0.055, 0.150],
+    "sole_grid_nx": 5,
+    "sole_grid_y_m": [-0.040, 0.040],
+    "sole_grid_ny": 3,
+    "nominal_root_z_m": 0.7697,
+    "height_clip_m": 0.30,
+    "missing_rel_height_m": -0.30,
+    "surrogate_edge_sigma_m": 0.015,
+    "surrogate_temp_m": 0.008
+  },
+  "generator": {
+    "future_frames": 86,
+    "protect_frames": 26,
+    "refill_frames": 10,
+    "height_lookahead": 28,
+    "reach_scale": 0.992
+  },
+  "snapshot": {
+    "capacity": 512,
+    "wm_window": 4,
+    "bptt_horizon": 16
+  },
+  "validation": {
+    "benchmark_batches": [1, 32, 128, 256, 512],
+    "benchmark_warmup": 5,
+    "benchmark_repeats": 3,
+    "benchmark_steps": 40,
+    "endurance_short_steps": 1000,
+    "endurance_long_steps": 10000,
+    "video_width": 1920,
+    "video_height": 1080,
+    "video_fps": 25
+  }
+}
