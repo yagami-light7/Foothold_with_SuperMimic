@@ -1,8 +1,6 @@
 import torch
 
-from roban_motion.m832_learner import GROUPS, config, expand_critic
 from roban_motion.m832_objective import event_return, gaussian_action, score_loss
-from supermimic.networks import Critic
 
 
 def test_event_reward_and_bootstrap_gradient():
@@ -79,6 +77,11 @@ def test_frozen_critic_preserves_value_state_gradient_and_finite_difference():
 
 
 def test_critic_migration_and_paired_configs():
+    import pytest
+
+    pytest.importorskip("isaaclab_newton")
+    from roban_motion.m832_learner import GROUPS, config, expand_critic
+    from supermimic.networks import Critic
     original = Critic(970)
     original.norm.update(torch.randn(8, 970))
     critic = expand_critic(original)

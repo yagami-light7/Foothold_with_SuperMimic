@@ -20,7 +20,10 @@ def finish_media(out):
     for group in GROUPS:
         with np.load(out / "evaluation" / f"{group}.npz") as raw:
             tracks[group] = dict(raw)
-    render_video_abc_comparison(out, tracks, milestone="M8.3.2", seed=83271, max_frames=None)
+    render_video_abc_comparison(out, tracks, milestone="M8.3.2", seed=83271, max_frames=None,
+                                scenes=((7, "Standing"), (0, "Equal cylinders"), (1, "Continuous ascent"),
+                                        (2, "Continuous descent"), (3, "Random heights"),
+                                        (4, "Turn and height change"), (6, "Dynamic command switch")))
     render_figures(out)
     for group in GROUPS:
         (out / "evaluation" / f"{group}.npz").unlink()

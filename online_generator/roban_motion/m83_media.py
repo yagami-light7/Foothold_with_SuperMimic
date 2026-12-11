@@ -209,7 +209,8 @@ def render_m83_figures(out_dir: Path):
 # =============================================================================
 
 def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str, np.ndarray]], *,
-                                milestone="M8.3", seed=83099, filename="abc_comparison.mp4", max_frames=200):
+                                milestone="M8.3", seed=83099, filename="abc_comparison.mp4", max_frames=200,
+                                scenes=None):
     avail = list(media_tracks)
     if not avail:
         return
@@ -227,7 +228,7 @@ def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str,
     sc_list = [(0, "Holdout 0: Flat Equal Cylinders"), (1, "Holdout 1: Continuous Up (+2~3.5cm)"), (3, "Holdout 3: Random Height (±4cm)")]
 
     with VideoWriter(v_path, W, H, FPS) as writer:
-        for sc_idx, sc_title in sc_list:
+        for sc_idx, sc_title in (sc_list if scenes is None else scenes):
             # 取三组中最长有效帧数，已跌倒的组定格在末帧并显式标注，避免短命组截断其它组的完整演示
             n_frames = max(media_tracks[g]["root_pos"].shape[0] for g in avail)
             for i in range(0, min(n_frames, max_frames) if max_frames else n_frames, 2):

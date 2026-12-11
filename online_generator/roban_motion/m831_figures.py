@@ -60,6 +60,20 @@ def render_figures(out, history=None):
                 ax.legend()
             save(pdf, fig, "Shared Newton validation windows")
 
+        if not history:
+            critic = [r for r in read_csv(out / "evaluation/critic.csv") if r["subset"] == "danger"]
+            if critic:
+                fig, axes = plt.subplots(1, 2, layout="constrained")
+                for group in sorted({r["group"] for r in critic}):
+                    records = [r for r in critic if r["group"] == group]
+                    x = [int(r["transitions"]) for r in records]
+                    axes[0].plot(x, [float(r["bias"]) for r in records], "o-", label=group)
+                    axes[1].plot(x, [float(r["correlation"]) for r in records], "o-")
+                axes[0].set(ylabel="Predicted minus Newton return", xlabel="Valid transitions")
+                axes[1].set(ylabel="Pearson correlation", xlabel="Valid transitions")
+                axes[0].legend()
+                save(pdf, fig, "Critic calibration on held-out danger states")
+
         if history:
             critic = [r for r in read_csv(out / "critic_calibration/real_return.csv") if r["subset"] == "danger"]
             grad = read_csv(out / "gradient_diagnosis/paired_cut.csv")
@@ -119,7 +133,7 @@ def render_figures(out, history=None):
             axes[0].set(xlabel="Valid transitions", ylabel="Mean per-step reward")
             axes[1].set(xlabel="Valid transitions", ylabel="Actor gradient L2", yscale="symlog")
             axes[0].legend()
-            title = "M8.3 historical learning curves (original clock)" if history else "M8.3.1 learning curves"
+            title = "M8.3 historical learning curves (original clock)" if history else f"{out.name} learning curves"
             save(pdf, fig, title)
 
 

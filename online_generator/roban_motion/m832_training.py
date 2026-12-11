@@ -31,6 +31,12 @@ def setup(args, group):
         cfg.update(adaptation_transitions=128, branch_transitions=32, joint_transitions=128)
         cfg["training"].update(buffer_steps=64, warmup_steps=24, wm_batch=8, pi_batch=8,
                                wm_batches=2, critic_epochs=1)
+    dense, _ = config(GROUPS[0])
+    sparse, _ = config(GROUPS[1])
+    cut, _ = config(GROUPS[2])
+    assert dense["training"] == sparse["training"] == cut["training"]
+    assert (dense["wm_type"], sparse["wm_type"], cut["wm_type"]) == ("dense", "sparse", "sparse")
+    assert (dense["gradient_cut"], sparse["gradient_cut"], cut["gradient_cut"]) == (False, False, True)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
@@ -40,6 +46,18 @@ def setup(args, group):
     env = CylinderTrainingEnv(args.batch, cfg, terrain, task, motion, pars, device=args.device,
                               seed=args.seed, curriculum_type=MixedCurriculum)
     return TgiLearner(env, actor, wm, critic, cfg)
+
+
+def preflight_cpu(args):
+    """验证服务器源码和资产，允许物理卡暂时被其他进程占用。"""
+    _, pars, _, task = _load_task_source("cpu")
+    for group in GROUPS[:2]:
+        cfg, _ = config(group)
+        wm_file = "wm_a_dense.pt" if group == GROUPS[0] else "wm_b_sparse.pt"
+        models(cfg, task, pars, "cpu", args.inputs / "wm_pretraining" / wm_file)
+    fixture = torch.load(args.inputs / "wm_validation/fixed_windows.pt", map_location="cpu", weights_only=True)
+    assert fixture["terrain"]["active"].shape[0] == 32 and fixture["critic"]["sparse"].shape[-1] == 68
+    print("CPU 检查通过：公共任务契约、Actor、Critic 迁移、两份 WM 和固定 H32 验证集", flush=True)
 
 
 @torch.no_grad()
@@ -61,7 +79,7 @@ def calibrate(critic, fixture, device):
     return rows
 
 
-def severe_rollback(rows):
+def severe_regression(rows):
     walking = [r for r in rows if not r["scenario"].startswith("stand")]
     return bool(walking) and all(r["fell"] and r["survived_steps"] < 50 for r in walking)
 
@@ -114,6 +132,7 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
             else:
                 ratio = (32 if args.smoke else 640) / args.batch
                 n = max(1, round(iteration * ratio) - round((iteration - 1) * ratio))
+                n = min(n, (target - env.valid_transitions + args.batch - 1) // args.batch)
             started = perf_counter()
             transitions = [env.step(actor, action_noise=cfg["training"]["action_noise_explore"],
                                     timing=performance if benchmark else None) for _ in range(n)]
@@ -129,7 +148,7 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
             rows.append(row)
             if row["terrain_faults"] + row["ref_faults"] > max(8, args.batch * max(n, 1) // 10):
                 raise RuntimeError(f"本轮真实采集故障过多 A/B/C 暂停 {group} J{iteration}")
-            if iteration % 50 == 0:
+            if not benchmark and iteration % 50 == 0:
                 persist(last, learner, iteration, row["wall_s"])
                 csv_extend(out / "metrics.csv", rows)
                 rows.clear()
@@ -163,8 +182,8 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
         tag = {"group": group, "phase": phase, "iteration": iteration, "target": target, "transitions": tx}
         csv_extend(args.output / "evaluation/wm.csv", [r | tag for r in fixed_wm(learner, fixture)])
         csv_extend(args.output / "evaluation/critic.csv", [r | tag for r in calibrate(learner.critic, fixture, args.device)])
-        if phase == "pre_branch" and group == GROUPS[1]:
-            paired_gradients(learner, args.output)
+        if group == GROUPS[1] and (phase == "pre_branch" or phase == "final" and not args.smoke):
+            paired_gradients(learner, args.output, phase)
         save_checkpoint(out / f"{phase}.pt", dict(pi=actor.state_dict(), wm=learner.wm.state_dict(),
                                                    critic=learner.critic.state_dict(), iter=iteration,
                                                    valid_transitions=tx, cfg=cfg))
@@ -184,7 +203,7 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
         if not best.exists() or rank > tuple(torch.load(best, weights_only=True, map_location="cpu")["rank"]):
             save_checkpoint(best, dict(rank=rank, pi=actor.state_dict(), iter=iteration, valid_transitions=tx))
         prior = read_csv(out / "progress_checks.csv")
-        collapse = severe_rollback(data)
+        collapse = severe_regression(data)
         write_csv(out / "progress_checks.csv", [r for r in prior if r["phase"] != phase]
                   + [dict(phase=phase, collapsed=int(collapse))])
         if collapse and any(int(r["collapsed"]) for r in prior[-1:] if r["phase"] != phase):
@@ -197,7 +216,7 @@ def persist(path, learner, iteration, wall):
                     | {"milestone": "M8.3.2", "commit": os.getenv("M832_COMMIT", "工作树")})
 
 
-def paired_gradients(learner, output):
+def paired_gradients(learner, output, phase):
     start, history, ticket = learner.sample_actor_starts(learner.tcfg["pi_batch"])
     limit = reference_end_tick(learner.env.provider, ticket.clip)
     actors = tuple(learner.pi.parameters())
@@ -215,8 +234,10 @@ def paired_gradients(learner, output):
             pw = torch.cat([g.flatten() for g in torch.autograd.grad(diag["pathwise_loss"], actors, retain_graph=True)])
             lr = torch.cat([g.flatten() for g in torch.autograd.grad(learner.lr_weight * diag["score_loss"], actors)])
             torch.testing.assert_close(vector, pw + lr, atol=1e-4, rtol=1e-4)
+            if not bool(vector.isfinite().all()):
+                raise RuntimeError("分叉配对检查发现非有限 Actor 梯度")
             gradients.append(vector)
-            rows.append(dict(cut=int(enabled), loss=float(loss.detach()), total_norm=float(vector.norm()),
+            rows.append(dict(phase=phase, cut=int(enabled), loss=float(loss.detach()), total_norm=float(vector.norm()),
                              pathwise_norm=float(pw.norm()), weighted_score_norm=float(lr.norm()),
                              cut_rate=float(diag["cut_trigger_rate"]),
                              effective_horizon=float(diag["mean_effective_horizon"])))
@@ -226,7 +247,8 @@ def paired_gradients(learner, output):
         learner.critic.requires_grad_(True)
         torch.cuda.set_rng_state(rng, learner.device)
     cosine = torch.nn.functional.cosine_similarity(gradients[0], gradients[1], dim=0)
-    write_csv(output / "gradient_validation/paired_cut.csv", [r | {"cosine": float(cosine)} for r in rows])
+    path = output / "gradient_validation/paired_cut.csv"
+    write_csv(path, [r for r in read_csv(path) if r.get("phase") != phase] + [r | {"cosine": float(cosine)} for r in rows])
 
 
 def run(args):
@@ -237,10 +259,11 @@ def run(args):
         return
     adapt, branch, joint = (128, 32, 128) if args.smoke else (
         cfg["adaptation_transitions"], cfg["branch_transitions"], cfg["joint_transitions"])
+    phases = [("adaptation", adapt, (a, b)), ("pre_branch", adapt + branch, (a, b))]
+    if not args.smoke:
+        phases += [("early_end", adapt + int(joint * .25), GROUPS), ("middle_end", adapt + int(joint * .55), GROUPS)]
+    phases.append(("final", adapt + joint, GROUPS))
     protocol = args.output / "training/protocol.csv"
-    phases = [("adaptation", adapt, (a, b)), ("pre_branch", adapt + branch, (a, b)),
-              ("early_end", adapt + int(joint * .25), GROUPS), ("middle_end", adapt + int(joint * .55), GROUPS),
-              ("final", adapt + joint, GROUPS)]
     branch_file = args.output / "shared_warmup/branch.pt"
     run_file = args.output / "training/run.txt"
     run_file.parent.mkdir(parents=True, exist_ok=True)
@@ -262,7 +285,8 @@ def run(args):
             print(f"{group} {phase} 完成，预算 {target}", flush=True)
     if not args.smoke:
         from .m832_eval import finish_media
-        finish_media(args.output)
+        if all((args.output / "evaluation" / f"{group}.npz").exists() for group in GROUPS):
+            finish_media(args.output)
 
 
 def main():
@@ -274,8 +298,12 @@ def main():
     parser.add_argument("--seed", type=int, default=183)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--benchmark", choices=GROUPS)
+    parser.add_argument("--check-assets", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
+    if args.check_assets:
+        preflight_cpu(args)
+        return
 
     def stop(_signal, _frame):
         global STOP

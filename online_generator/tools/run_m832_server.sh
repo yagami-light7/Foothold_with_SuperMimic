@@ -26,8 +26,12 @@ git -C "$root" diff --quiet
 git -C "$root" diff --cached --quiet
 commit="$(git -C "$root" rev-parse --short HEAD)"
 uuid="$(nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)"
-[[ "$uuid" == GPU-* && -z "$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)" ]] ||
-  { echo '物理 GPU 1 当前不可用'; exit 2; }
+[[ "$uuid" == GPU-* ]] || { echo '未找到物理 GPU 1'; exit 2; }
+compute_apps="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
+if [[ "$mode" != check && -n "$compute_apps" ]]; then
+  echo '物理 GPU 1 当前被占用'
+  exit 2
+fi
 repo="/workspace/ljy/${root#"$host/"}"
 dest=/workspace/ljy/results/m8_3_2
 runtime=/workspace/ljy/runtime
@@ -48,6 +52,7 @@ batch="${M832_BATCH:-512}"
 [[ "$batch" == 512 || "$batch" == 256 ]] || { echo '正式批量支持 B512 或 B256'; exit 2; }
 case "$mode" in
   check)
+    "${run[@]}" -m roban_motion.m832_training --output "$dest" --inputs "$inputs" --check-assets
     "${run[@]}" - "$inputs" <<'PY'
 from pathlib import Path
 import sys
