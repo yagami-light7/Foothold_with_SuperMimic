@@ -170,7 +170,8 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
             summary = {k: float(np.mean([r[k] for r in rows])) for k in (
                 "wm_fwd_ms", "wm_bwd_ms", "actor_fwd_ms", "actor_bwd_ms", "critic_ms", "terrain_query_ms", "score_ms")}
             write_csv(args.output / "server_preflight" / f"{group}_B{args.batch}.csv", [dict(
-                group=group, batch=args.batch, valid_tps=(tx - cfg["training"]["warmup_steps"] * args.batch) / elapsed,
+                group=group, batch=args.batch, physical_gpu=os.getenv("M832_GPU", ""), cpu_set=os.getenv("M832_CPUSET", ""),
+                valid_tps=(tx - cfg["training"]["warmup_steps"] * args.batch) / elapsed,
                 peak_vram_mib=max(stats["gpu_vram_peak_mib"], torch.cuda.max_memory_allocated() / 2**20),
                 **summary, **{k + "_s": v for k, v in performance.items()})])
             return last

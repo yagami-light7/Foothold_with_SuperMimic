@@ -7,7 +7,7 @@ root="$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 host="${M832_SERVER_ROOT:-/home/lpz/ljy/workspace}"
 container="${M832_CONTAINER:-MySuperMimic}"
 session="${M832_TMUX:-roban-m832}"
-gpu=1
+gpu="${M832_GPU:-6}"
 out="$host/results/m8_3_2"
 case "$mode" in
   status)
@@ -25,11 +25,12 @@ esac
 git -C "$root" diff --quiet
 git -C "$root" diff --cached --quiet
 commit="$(git -C "$root" rev-parse --short HEAD)"
+[[ "$gpu" == 6 || "$gpu" == 1 ]] || { echo '请输入已获授权的物理 GPU 编号'; exit 2; }
 uuid="$(nvidia-smi -i "$gpu" --query-gpu=uuid --format=csv,noheader)"
-[[ "$uuid" == GPU-* ]] || { echo '未找到物理 GPU 1'; exit 2; }
+[[ "$uuid" == GPU-* ]] || { echo "未找到物理 GPU $gpu"; exit 2; }
 compute_apps="$(nvidia-smi -i "$gpu" --query-compute-apps=pid --format=csv,noheader)"
 if [[ "$mode" != check && -n "$compute_apps" ]]; then
-  echo '物理 GPU 1 当前被占用'
+  echo "物理 GPU $gpu 当前被占用"
   exit 2
 fi
 repo="/workspace/ljy/${root#"$host/"}"
@@ -37,8 +38,8 @@ dest=/workspace/ljy/results/m8_3_2
 runtime=/workspace/ljy/runtime
 inputs="$dest/inputs"
 python=/opt/isaaclab-venv/bin/python
-cpus="${M832_CPUSET:-0-7}"
-vars=("CUDA_VISIBLE_DEVICES=$uuid" "M832_COMMIT=$commit" "PYTHONPATH=$repo/online_generator:$repo:$runtime/MySupermimic"
+cpus="${M832_CPUSET:-$([[ "$gpu" == 6 ]] && echo 64-71 || echo 0-7)}"
+vars=("CUDA_VISIBLE_DEVICES=$uuid" "M832_COMMIT=$commit" "M832_GPU=$gpu" "M832_CPUSET=$cpus" "PYTHONPATH=$repo/online_generator:$repo:$runtime/MySupermimic"
       "M77_M76_OUTPUT=$runtime/m7_6" "M77_TASK_CONTRACT=$runtime/roban_task_contract.pt"
       "SUPERMIMIC_ROBOT=roban" "ROBAN_REFERENCE_REVISION=F" "PYTHONDONTWRITEBYTECODE=1"
       "OMP_NUM_THREADS=1" "MKL_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1" "MUJOCO_GL=egl"
@@ -81,7 +82,7 @@ PY
     for group in A_dense B_sparse C_sparse_cut; do
       test -s "$out/server_preflight/${group}_B$batch.csv" || { echo "请先完成 B$batch 三组短预检"; exit 2; }
     done
-    python3 - "$out/server_preflight" "$batch" <<'PY'
+    python3 - "$out/server_preflight" "$batch" "$gpu" "$cpus" <<'PY'
 import csv
 from pathlib import Path
 import sys
@@ -92,6 +93,8 @@ for group in ("A_dense", "B_sparse", "C_sparse_cut"):
         row = next(csv.DictReader(stream))
     if float(row["peak_vram_mib"]) >= 22000 or float(row["valid_tps"]) <= 0:
         raise SystemExit(f"{group} 短预检余量不足，请核对 B256")
+    if (row["physical_gpu"], row["cpu_set"]) != tuple(sys.argv[3:5]):
+        raise SystemExit(f"{group} 短预检的物理卡或 CPU 绑定与当前配置不符")
 PY
     if docker exec "$container" tmux has-session -t "$session" 2>/dev/null; then
       echo "会话 $session 已存在"
