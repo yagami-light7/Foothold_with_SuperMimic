@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
 from math import cos, sin
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -64,7 +65,9 @@ class UnifiedCylinderCurriculum:
         cc = cfg["curriculum_transitions"]
         self.stage_1_end = int(cc["stage_1_end"])
         self.stage_2_end = int(cc["stage_2_end"])
-        self.stage = 1
+        self.stage = 0 if "stage_0_end" in cc else 1
+        self.stage_0_end = int(cc.get("stage_0_end", 0))
+        self.stage_cap = 3
         self.actual_counts: Counter = Counter()
         self.actual_params: list[tuple[float, float, float, float]] = []
 
@@ -74,12 +77,22 @@ class UnifiedCylinderCurriculum:
             self.stage = 3
         elif valid_transitions >= self.stage_1_end:
             self.stage = 2
-        else:
+        elif valid_transitions >= self.stage_0_end:
             self.stage = 1
+        else:
+            self.stage = 0
+        self.stage = min(self.stage, self.stage_cap)
         return self.stage
 
-    def sample_spec(self, rng: np.random.Generator, *, num_steps: int = 10, current_z: float = 0.0) -> GaitCommandSpec:
+    def sample_spec(self, rng: np.random.Generator, *, num_steps: int = 10, current_z: float = 0.0) -> GaitCommandSpec | None:
         """按当前课程阶段采样合法 Goal-first 指令并记录真实采样统计。"""
+        if self.stage == 0:
+            if rng.random() < .5:
+                self.actual_counts["s0_standing"] += 1
+                return None
+            self.actual_counts["s0_start_stop"] += 1
+            return GaitCommandSpec("flat_straight", .15, .70, num_steps=2,
+                                   radius_range=(.16, .18), first_foot=int(rng.integers(2)), stop_at_end=True)
         if self.stage == 1:
             # Stage 1：等高支撑柱适应（较短步幅、较低步频、宽裕半径）
             mode = "flat_straight"
@@ -100,12 +113,13 @@ class UnifiedCylinderCurriculum:
             step_len = float(rng.uniform(0.15, 0.22))
             step_freq = float(rng.uniform(0.65, 0.90))
             yaw_rate = float(rng.uniform(-0.08, 0.08)) if mode in ("flat_straight", "random_height") else 0.0
+            stage_two_max = float(self.cfg["curriculum_transitions"].get("stage_2_height_m", .025))
             if mode == "continuous_up":
-                dz_range = (0.010, 0.025)
+                dz_range = (0.010, stage_two_max)
             elif mode == "continuous_down":
-                dz_range = (-0.025, -0.010)
+                dz_range = (-stage_two_max, -0.010)
             elif mode in ("alternating_height", "random_height"):
-                dz_range = (-0.025, 0.025)
+                dz_range = (-stage_two_max, stage_two_max)
             else:
                 dz_range = (0.0, 0.0)
             foot_yaw = 4.0 if mode != "flat_straight" else 0.0
@@ -400,7 +414,6 @@ class CylinderTrainingEnv:
             scene_cfg=scene,
         )
         self.sim.perturb_probability = 0.0
-        self.decimation = int(getattr(self.sim, "decimation", 8))
         self._gc = self.sim.ground_contacts()
         self.bridge = NewtonCylinderBridge(
             self.sim.physics.get_model(),
@@ -453,8 +466,44 @@ class CylinderTrainingEnv:
         """读取 Newton 机器人局部环境坐标系状态（MultiReferenceSim.state() 已扣除 env_origins）。"""
         return self.sim.state()
 
+    def advance_control(self, before, target, timing=None):
+        """每控制步只推进一次仿真，在原八个求解器子步内读取接触。"""
+        from .m313_training import checked_physics
+
+        sim, manager = self.sim, self.sim.physics
+        original_step = manager._step_solver
+        force = [target.new_zeros((self.num_envs, 2)) for _ in range(3)]
+        real = torch.zeros_like(force[0], dtype=torch.bool)
+        slots = torch.zeros_like(self.pmg.pool.active)
+        substeps = 0
+
+        def observe(s0, s1, control, contacts, dt):
+            nonlocal substeps
+            original_step(s0, s1, control, contacts, dt)
+            if timing is not None:
+                torch.cuda.synchronize(self.device)
+                sense_start = perf_counter()
+            reading = self.bridge.read_contacts(s1, contacts_obj=self._gc.contacts)
+            for dest, key in zip(force, ("top_force", "side_force", "floor_force"), strict=True):
+                dest.copy_(torch.maximum(dest, reading[key]))
+            real.logical_or_(reading["real_contact"])
+            slots.logical_or_(reading["slot_contact"])
+            if timing is not None:
+                torch.cuda.synchronize(self.device)
+                timing["contact"] = timing.get("contact", 0.) + perf_counter()-sense_start
+            substeps += 1
+
+        manager._step_solver = observe
+        try:
+            after, valid = checked_physics(sim, before, target, isolate_recoverable=True)
+        finally:
+            manager._step_solver = original_step
+        if substeps != 8 or abs(substeps*manager._solver_dt-.02) > 1e-9:
+            raise RuntimeError(f"物理时钟错误：{substeps} 个子步，子步时长 {manager._solver_dt:g} s")
+        return after, valid, *force, real, slots
+
     @torch.no_grad()
-    def reset_envs(self, env_ids: torch.Tensor, *, specs: list[GaitCommandSpec] | None = None):
+    def reset_envs(self, env_ids: torch.Tensor, *, specs: list[GaitCommandSpec | None] | None = None):
         """异步复位指定环境（柱池、在线生成器、Newton 物理机器人、观测历史与 Episode 计数）。"""
         if not len(env_ids):
             return
@@ -463,13 +512,19 @@ class CylinderTrainingEnv:
             specs = [self.curriculum.sample_spec(self.rng, num_steps=10) for _ in ids_list]
 
         self.pmg.reset_envs(env_ids, specs, self.rng)
+        g = self.pmg.generator
+        bad = env_ids[(g.motion_failure[env_ids] != 0) | (g.ring.tail[env_ids]-g.ring.head[env_ids]<66)]
+        if len(bad):
+            self.reason_counts["REFERENCE_FAULT"] += len(bad)
+            self.pmg.reset_envs(bad, [None]*len(bad), self.rng)
+            if bool(((g.motion_failure[bad] != 0) | (g.ring.tail[bad]-g.ring.head[bad]<66)).any()):
+                raise RuntimeError("独立站姿复位仍无法建立合法参考窗")
         self.episodes[env_ids] += 1
         self.ep_step[env_ids] = 0
         self.provider.reset(env_ids, env_ids, torch.ones_like(env_ids, dtype=torch.bool))
 
         # 同步最新圆柱碰撞体至 Newton GPU 并放置机器人到初始参考位姿
         self.bridge.sync_from_pool(self.pmg.pool, env_origins=self.sim.scene.env_origins)
-        g = self.pmg.generator
         f0 = g.ring.frames.read(env_ids, g.ring.head[env_ids])
         init_state = (
             f0.root_position.float(),
@@ -503,9 +558,23 @@ class CylinderTrainingEnv:
         action_noise: float = 0.0,
         record_replay: bool = True,
         allow_dynamic_replan: bool = True,
+        diagnostic=None,
+        timing=None,
     ) -> dict[str, Any]:
         """推进 1 个 50 Hz 控制步（8 个 Newton Substep），返回诊断并写入对齐 Replay/Snapshot。"""
         g = self.pmg.generator
+        mark = 0.
+
+        def measure(name=None):
+            nonlocal mark
+            if timing is not None:
+                torch.cuda.synchronize(self.device)
+                now = perf_counter()
+                if name is not None:
+                    timing[name] = timing.get(name, 0.) + now - mark
+                mark = now
+
+        measure()
         st_before = self._sim_state()
         a_prev_before = self.sim.a_prev.clone()
         a_prev2_before = self.sim.a_prev2.clone()
@@ -519,53 +588,48 @@ class CylinderTrainingEnv:
         # 1) 发放当前票据并保存 Reference Snapshot 与不可变 Terrain Snapshot（行号与 Replay 严格对齐）
         ticket = self.provider.issue(f_before)
         goal = self.task.goals.goal(st_before, f_before, f_before, ticket)
-        obs_in = self.task.add_noise(self.history)
+        obs_in = self.task.add_noise(self.history) if diagnostic is None else self.history
         action = actor(obs_in, goal, action_noise=action_noise)
         pd_target = self.task.executed_target(action, startup_q_before, f_before)
         a_exec = self.task.effective_action(pd_target)
+        measure("actor_inference")
 
         # 2) 在 8 个物理 Substep 中推进 Newton 并聚合真实柱顶/柱侧/安全底面接触
         self.bridge.sync_from_pool(self.pmg.pool, env_origins=self.sim.scene.env_origins)
+        measure("terrain_update")
         q_des = self.sim.pd_target(action)
-        self.sim.robot.set_joint_position_target(q_des)
-        self.sim.scene.write_data_to_sim()
-        sub_top = torch.zeros((self.num_envs, 2), device=self.device, dtype=torch.float32)
-        sub_side = torch.zeros((self.num_envs, 2), device=self.device, dtype=torch.float32)
-        sub_floor = torch.zeros((self.num_envs, 2), device=self.device, dtype=torch.float32)
-        sub_real = torch.zeros((self.num_envs, 2), device=self.device, dtype=torch.bool)
-        sub_slot = torch.zeros((self.num_envs, self.pmg.pool.capacity), device=self.device, dtype=torch.bool)
-        contacts_obj = self._gc.contacts
-        for _ in range(self.decimation):
-            self.sim.physics.step()
-            ct = self.bridge.read_contacts(self.sim.physics.get_state_0(), contacts_obj=contacts_obj)
-            sub_top = torch.maximum(sub_top, ct["top_force"])
-            sub_side = torch.maximum(sub_side, ct["side_force"])
-            sub_floor = torch.maximum(sub_floor, ct["floor_force"])
-            sub_real |= ct["real_contact"]
-            sub_slot |= ct["slot_contact"]
-        self.sim.scene.update(dt=0.02)
+        if diagnostic is not None:
+            torch.testing.assert_close(pd_target, q_des, rtol=0, atol=0)
+        st_after, physics_valid, sub_top, sub_side, sub_floor, sub_real, sub_slot = self.advance_control(st_before, q_des, timing)
+        measure("physics_including_contact")
 
         self.sim.a_prev2.copy_(a_prev_before)
         self.sim.a_prev.copy_(action)
         self.ep_step += 1
         self.sim.ep_step.copy_(self.ep_step)
         self.sim.f.copy_(self.ep_step)
-        st_after = self._sim_state()
+        if physics_valid is not None:
+            st_after = tuple(torch.where(physics_valid.reshape((-1,) + (1,)*(s.ndim-1)), s, old)
+                             for s, old in zip(st_after, st_before, strict=True))
         contact_after = sub_real.float()
         self.last_contact.copy_(contact_after)
 
         # 3) 计算原 SuperMimic Reward（绑定当前真实柱池，零修改公式与权重）
         with self.terrain_reward.bind_terrain(self.pmg.terrain, g.envs):
-            rew = self.task.reward(
+            reward = self.task.reward(
                 st_after, self.ep_step, action, a_prev_before,
+                terms=diagnostic is not None,
                 command=ticket, ep_step=self.ep_step, a_prev2=a_prev2_before, pd_target=pd_target,
             )
+        rew = reward if diagnostic is None else reward[0]
+        measure("reward")
 
         # 3.5) 必须在 pmg.step() 推进参考环之前捕获 Reference Snapshot 与不可变历史 Terrain Snapshot！
         snap_row = 0
         if record_replay:
             snap_row = self.terrain_snapshots.record(self.pmg.pool, ep_before, g.ring.revision, f_before)
             self.ref_snapshots.add(ticket)
+        measure("snapshot")
 
         # 4) 推进在线生成器（带 BPTT 空间+时间双保护与流式续采）
         # 先用当前 Root XY 与真实接触槽位刷新保护锁
@@ -585,10 +649,15 @@ class CylinderTrainingEnv:
         ready = self.pmg.step(
             torch.ones(self.num_envs, device=self.device, dtype=torch.bool),
             actual_contact_slots=sub_slot,
-            auto_replenish_rng=self.rng,
+            auto_replenish_rng=self.rng if self.curriculum.stage and diagnostic is None else None,
+            replenish_spec=self.curriculum.sample_spec,
+            timing=timing,
         )
+        measure("online_generator")
         ref_fault = (~ready) | (g.motion_failure != 0)
         terr_fault = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+        if physics_valid is not None:
+            terr_fault |= ~physics_valid
         if self.bridge.teleport_violations > 0:
             terr_fault[:] = True
 
@@ -604,6 +673,9 @@ class CylinderTrainingEnv:
             ep_step=self.ep_step,
             max_steps=max_s,
         )
+        if diagnostic is not None:
+            diagnostic(st_before, st_after, action, q_des, goal, ticket, f_before, ep_before,
+                       sub_top, sub_side, sub_floor, term_info, reward)
 
         # 6) 写入与快照行严格对齐的 ReplayBuffer
         if record_replay:
@@ -632,6 +704,7 @@ class CylinderTrainingEnv:
                 "terrain_version": tv_before,
                 "snap_row": torch.full((self.num_envs,), snap_row, device=self.device, dtype=torch.long),
             })
+        measure("replay")
 
         # 更新有效 Transition 计数与课程阶段
         n_valid = int(term_info["valid_transition"].sum())
@@ -643,21 +716,25 @@ class CylinderTrainingEnv:
                 self.reason_counts[r_enum.name] += int((term_info["reason"] == int(r_enum)).sum())
 
         # 更新滚动本体观测历史，并对结束的环境执行异步单环境复位
+        reset_ids = g.envs[term_info["done"]]
+        if len(reset_ids):
+            self.reset_envs(reset_ids)
+            # 复位必须先恢复批次 Reference，避免准备存活环境票据时读取坏行。
+            st_after = self._sim_state()
         alive_ids = g.envs[~term_info["done"]]
         if len(alive_ids):
             next_ticket = self.provider.issue(self.ep_step)
             o_next = self.task.goals.obs(self.task, st_after, action, self.sim.xi, self.ep_step, next_ticket)
             self.history[alive_ids] = torch.cat((self.history[alive_ids, 1:], o_next[alive_ids, None, :]), dim=1)
 
-        reset_ids = g.envs[term_info["done"]]
-        if len(reset_ids):
-            self.reset_envs(reset_ids)
+        measure("reset")
 
         return {
             "mean_reward": float(rew[term_info["valid_transition"]].mean()) if n_valid else 0.0,
             "n_valid": n_valid,
             "n_fall": int(term_info["policy_fall"].sum()),
             "n_ref_fault": int(term_info["reference_fault"].sum()),
+            "n_terrain_fault": int((term_info["reason"] == int(TerminationReason.TERRAIN_FAULT)).sum()),
             "n_time_limit": int(term_info["time_limit"].sum()),
             "top_force": sub_top,
             "side_force": sub_side,
@@ -698,9 +775,12 @@ def run_holdout_evaluation(
     eval_seed: int = 83099,
     max_steps: int = 240,
     record_media: bool = False,
+    scenarios=HOLDOUT_SCENARIOS,
+    common_steps: int = 20,
+    full_sequence: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """在完全独立的 7 场景 Holdout 圆柱环境中公平评估 A/B/C，所有组使用相同初始状态、地形与随机种子。"""
-    n_sc = len(HOLDOUT_SCENARIOS)
+    n_sc = len(scenarios)
     env = CylinderTrainingEnv(
         n_sc, cfg, m82_cfg, original_task, motion, pars,
         device=device, seed=eval_seed, max_episode_steps=max_steps,
@@ -713,10 +793,16 @@ def run_holdout_evaluation(
             actor.eval()
             # 每组使用完全相同的随机种子重建 7 个独立 Holdout 场景
             env.rng = np.random.default_rng(eval_seed)
-            specs = [s[1] for s in HOLDOUT_SCENARIOS]
-            switches = {i: s[2] for i, s in enumerate(HOLDOUT_SCENARIOS) if s[2] is not None}
+            specs = [s[1] for s in scenarios]
+            switches = {i: s[2] for i, s in enumerate(scenarios) if s[2] is not None}
             g = env.pmg.generator
-            env.pmg.reset_envs(g.envs, specs, env.rng, command_switches=switches)
+            schedules = env.pmg.reset_envs(g.envs, specs, env.rng, command_switches=switches)
+            planned_steps = [len(plan) if full_sequence else sum(step.touchdown <= max_steps for step in plan)
+                             for plan in schedules]
+            initial_fault = (g.motion_failure != 0) | (g.ring.tail - g.ring.head < 66)
+            invalid_ids = g.envs[initial_fault]
+            if len(invalid_ids):
+                env.pmg.reset_envs(invalid_ids, [None] * len(invalid_ids), env.rng)
             env.episodes.zero_()
             env.ep_step.zero_()
             env.provider.reset(g.envs, g.envs, torch.ones_like(g.envs, dtype=torch.bool))
@@ -744,15 +830,17 @@ def run_holdout_evaluation(
             env.history.copy_(o0[:, None, :].expand(-1, env.hist_len, -1))
             env.last_contact.fill_(1.0)
 
-            alive = torch.ones(n_sc, device=env.device, dtype=torch.bool)
+            alive = ~initial_fault
             fell = torch.zeros(n_sc, device=env.device, dtype=torch.bool)
-            ref_faulted = torch.zeros(n_sc, device=env.device, dtype=torch.bool)
+            ref_faulted = initial_fault.clone()
+            physics_faulted = torch.zeros_like(fell)
             survived_steps = torch.zeros(n_sc, device=env.device, dtype=torch.long)
             sidewall_hits = torch.zeros(n_sc, device=env.device, dtype=torch.long)
             floor_hits = torch.zeros(n_sc, device=env.device, dtype=torch.long)
             premature_hits = torch.zeros(n_sc, device=env.device, dtype=torch.long)
             scuff_hits = torch.zeros(n_sc, device=env.device, dtype=torch.long)
             foot_pos_sq = torch.zeros(n_sc, device=env.device, dtype=torch.float64)
+            common_pos_sq = torch.zeros_like(foot_pos_sq)
             foot_ori_sq = torch.zeros(n_sc, device=env.device, dtype=torch.float64)
             support_cov_sum = torch.zeros(n_sc, device=env.device, dtype=torch.float64)
             stance_drift_sum = torch.zeros(n_sc, device=env.device, dtype=torch.float64)
@@ -761,52 +849,43 @@ def run_holdout_evaluation(
             strict_steps_total = torch.zeros(n_sc, device=env.device, dtype=torch.long)
             td_err_sum = torch.zeros(n_sc, device=env.device, dtype=torch.float64)
             td_err_cnt = torch.zeros(n_sc, device=env.device, dtype=torch.long)
+            lo_err_sum = torch.zeros_like(td_err_sum)
+            lo_err_cnt = torch.zeros_like(td_err_cnt)
 
             prev_ref_c = torch.ones((n_sc, 2), device=env.device, dtype=torch.bool)
             prev_real_c = torch.ones((n_sc, 2), device=env.device, dtype=torch.bool)
             prev_fp = env.terrain_reward.foot_state(st0)[0].clone()
             last_td_tick = torch.full((n_sc, 2), -999, device=env.device, dtype=torch.long)
+            last_lo_tick = last_td_tick.clone()
 
             rec = {k: [] for k in ("root_pos", "root_quat", "joint_pos", "foot_pos", "cyl_cx", "cyl_cy", "cyl_tz", "cyl_bz", "cyl_r", "cyl_act", "cyl_st", "top_force", "real_contact")}
 
             for step_i in range(max_steps):
                 st_b = env._sim_state()
-                tk = env.provider.issue(env.ep_step)
+                # 票据保留发放时钟，计算后状态时另增实际步数。
+                tk = env.provider.issue(env.ep_step.clone())
                 goal = env.task.goals.goal(st_b, env.ep_step, env.ep_step, tk)
                 action = actor(env.history, goal, action_noise=0.0)
-                pd_t = env.task.executed_target(action, env.sim.startup_q, env.ep_step)
+                # 已结束的环境复位为固定站姿并持续发零残差，避免影响同批其他试次。
+                action = torch.where(alive[:, None], action, torch.zeros_like(action))
 
                 env.bridge.sync_from_pool(env.pmg.pool, env_origins=env.sim.scene.env_origins)
                 q_des = env.sim.pd_target(action)
-                env.sim.robot.set_joint_position_target(q_des)
-                env.sim.scene.write_data_to_sim()
-                sub_top = torch.zeros((n_sc, 2), device=env.device)
-                sub_side = torch.zeros((n_sc, 2), device=env.device)
-                sub_floor = torch.zeros((n_sc, 2), device=env.device)
-                sub_real = torch.zeros((n_sc, 2), device=env.device, dtype=torch.bool)
-                sub_slot = torch.zeros((n_sc, env.pmg.pool.capacity), device=env.device, dtype=torch.bool)
-                c_obj = env._gc.contacts
-                for _ in range(env.decimation):
-                    env.sim.physics.step()
-                    ct = env.bridge.read_contacts(env.sim.physics.get_state_0(), contacts_obj=c_obj)
-                    sub_top = torch.maximum(sub_top, ct["top_force"])
-                    sub_side = torch.maximum(sub_side, ct["side_force"])
-                    sub_floor = torch.maximum(sub_floor, ct["floor_force"])
-                    sub_real |= ct["real_contact"]
-                    sub_slot |= ct["slot_contact"]
-                env.sim.scene.update(dt=0.02)
+                st_a, physics_valid, sub_top, sub_side, sub_floor, sub_real, sub_slot = env.advance_control(st_b, q_des)
+                if physics_valid is not None:
+                    st_a = tuple(torch.where(physics_valid.reshape((-1,) + (1,)*(s.ndim-1)), s, old)
+                                 for s, old in zip(st_a, st_b, strict=True))
 
                 env.sim.a_prev2.copy_(env.sim.a_prev)
                 env.sim.a_prev.copy_(action)
                 env.ep_step += alive.long()
                 env.sim.ep_step.copy_(env.ep_step)
                 env.sim.f.copy_(env.ep_step)
-                st_a = env._sim_state()
                 fp_a, fr_a, fv_a, _ = env.terrain_reward.foot_state(st_a)
-                cur_ref = g.ring.frames.read(g.envs, g.ring.head)
-                ref_fp = cur_ref.foot_position.float()
-                ref_fr = quat_to_mat(cur_ref.foot_orientation.float())
-                ref_c = cur_ref.contacts.bool()
+                next_ref = tk.sample(env.ep_step[:, None], ("foot_p", "foot_R", "contact"))
+                ref_fp = next_ref["foot_p"][:, 0]
+                ref_fr = next_ref["foot_R"][:, 0]
+                ref_c = next_ref["contact"][:, 0].bool()
 
                 # 记录视频轨迹（取场景 3 holdout_random_height 与场景 1 holdout_cont_up）
                 if record_media:
@@ -834,13 +913,18 @@ def run_holdout_evaluation(
 
                 # 触地时刻对齐与严格落脚判定（真实触地且距参考足端 < 0.05 m、覆盖率 >= 0.70、无侧碰）
                 real_td = (~prev_real_c) & sub_real
+                real_lo = prev_real_c & ~sub_real
                 last_td_tick = torch.where(real_td, torch.full_like(last_td_tick, step_i), last_td_tick)
+                last_lo_tick = torch.where(real_lo, torch.full_like(last_lo_tick, step_i), last_lo_tick)
                 ref_td = (~prev_ref_c) & ref_c
+                ref_lo = prev_ref_c & ~ref_c
                 for i_e in range(n_sc):
                     if not bool(alive[i_e]):
                         continue
                     survived_steps[i_e] += 1
                     foot_pos_sq[i_e] += float(pos_err[i_e].mean())
+                    if step_i < common_steps:
+                        common_pos_sq[i_e] += float(pos_err[i_e].mean())
                     foot_ori_sq[i_e] += float(ori_ang[i_e].square().mean())
                     support_cov_sum[i_e] += float(cov[i_e].mean())
                     sidewall_hits[i_e] += int((sub_side[i_e] > 10.0).any())
@@ -849,6 +933,11 @@ def run_holdout_evaluation(
                     premature_hits[i_e] += int(((~ref_c[i_e]) & sub_real[i_e]).any())
                     scuff_hits[i_e] += int((sub_real[i_e] & (fv_a[i_e, :, :2].norm(dim=-1) > 0.25)).any())
                     for side in range(2):
+                        if bool(ref_lo[i_e, side]):
+                            dt_lo = abs(step_i - int(last_lo_tick[i_e, side]))
+                            if dt_lo <= 12:
+                                lo_err_sum[i_e] += dt_lo
+                                lo_err_cnt[i_e] += 1
                         if bool(sub_real[i_e, side] & prev_real_c[i_e, side]):
                             stance_drift_sum[i_e] += float((fp_a[i_e, side, :2] - prev_fp[i_e, side, :2]).norm())
                             stance_samples[i_e] += 1
@@ -859,7 +948,8 @@ def run_holdout_evaluation(
                                 td_err_sum[i_e] += dt_td
                                 td_err_cnt[i_e] += 1
                             # 严格落脚：距参考 <= 5 cm、有效覆盖 >= 70%、且触地前后 8 步内有真实柱顶接触
-                            if float(pos_err[i_e, side].sqrt()) <= 0.05 and float(cov[i_e, side]) >= 0.70 and (bool(sub_real[i_e, side]) or dt_td <= 8):
+                            if (float(pos_err[i_e, side].sqrt()) <= .05 and float(cov[i_e, side]) >= .70
+                                    and float(sub_side[i_e,side]) <= 10. and (bool(sub_real[i_e,side]) or dt_td <= 8)):
                                 strict_steps_ok[i_e] += 1
 
                 prev_ref_c.copy_(ref_c)
@@ -870,52 +960,65 @@ def run_holdout_evaluation(
                 env.pmg.pool.update_lifecycle(g.envs, g.ring.head, protect_frames=g.protect, actual_contact_slots=sub_slot, root_xy=st_a[0][:, :2])
                 ready = env.pmg.step(alive, actual_contact_slots=sub_slot)
                 rf = alive & ((~ready) | (g.motion_failure != 0))
+                pf = alive & ~physics_valid if physics_valid is not None else torch.zeros_like(alive)
                 env.ep_step.copy_(g.ring.head)
                 env.sim.ep_step.copy_(env.ep_step)
                 env.sim.f.copy_(env.ep_step)
                 t_info = env.termination.evaluate(
                     env.pmg.pool, st_a[0], st_a[1],
-                    floor_force=sub_floor, reference_fault=rf,
+                    floor_force=sub_floor, reference_fault=rf, terrain_fault=pf,
                     ep_step=env.ep_step, max_steps=torch.full((n_sc,), max_steps, device=env.device, dtype=torch.long),
                 )
                 fell |= alive & t_info["policy_fall"]
                 ref_faulted |= rf
-                alive &= (~t_info["policy_fall"]) & (~rf)
+                physics_faulted |= pf
+                stopped = alive & (t_info["policy_fall"] | rf | pf)
+                alive &= ~stopped
+                if not bool(alive.any()):
+                    break
+                if bool(stopped.any()):
+                    env.reset_envs(g.envs[stopped], specs=[None] * int(stopped.sum()))
 
                 # 更新观测历史
                 tk_n = env.provider.issue(env.ep_step)
-                o_n = env.task.goals.obs(env.task, st_a, action, env.sim.xi, env.ep_step, tk_n)
+                o_n = env.task.goals.obs(env.task, env._sim_state(), env.sim.a_prev, env.sim.xi, env.ep_step, tk_n)
                 env.history = torch.cat((env.history[:, 1:], o_n[:, None, :]), dim=1)
-                if not bool(alive.any()):
-                    break
 
-            for i_e, (sc_name, _, _) in enumerate(HOLDOUT_SCENARIOS):
+            for i_e, (sc_name, _, _) in enumerate(scenarios):
                 n_s = max(int(survived_steps[i_e]), 1)
                 n_st = int(strict_steps_total[i_e])
+                n_plan = planned_steps[i_e]
                 rows.append({
                     "group": group_name,
                     "scenario": sc_name,
                     "survived_steps": int(survived_steps[i_e]),
                     "max_steps": max_steps,
-                    "survived": int((not bool(fell[i_e])) and (not bool(ref_faulted[i_e]))),
+                    "survived": int(bool(alive[i_e])),
                     "fell": int(bool(fell[i_e])),
-                    "completed": int((int(survived_steps[i_e]) >= max_steps) and (not bool(fell[i_e]))),
-                    "strict_footstep_rate": round(int(strict_steps_ok[i_e]) / max(n_st, 1), 4),
+                    "completed": int(bool(alive[i_e]) and n_plan > 0 and int(strict_steps_ok[i_e]) >= n_plan),
+                    "strict_footstep_rate": round(int(strict_steps_ok[i_e]) / n_st, 4) if n_st else "",
                     "strict_steps_ok": int(strict_steps_ok[i_e]),
                     "strict_steps_total": n_st,
+                    "planned_steps": n_plan,
+                    "planned_step_completion_rate": round(int(strict_steps_ok[i_e])/n_plan, 4) if n_plan else "",
                     "foot_pos_rmse_mm": round(float(np.sqrt(float(foot_pos_sq[i_e]) / n_s)) * 1000.0, 2),
+                    "common_window_foot_rmse_mm": round(float(np.sqrt(float(common_pos_sq[i_e]) / common_steps))*1000,2)
+                    if int(survived_steps[i_e]) >= common_steps else "",
                     "foot_ori_rmse_deg": round(float(np.degrees(np.sqrt(float(foot_ori_sq[i_e]) / n_s))), 2),
                     "support_coverage": round(float(support_cov_sum[i_e]) / n_s, 4),
                     "stance_drift_mm": round(float(stance_drift_sum[i_e]) / max(int(stance_samples[i_e]), 1) * 1000.0, 3),
-                    "td_timing_err_ms": round(float(td_err_sum[i_e]) / max(int(td_err_cnt[i_e]), 1) * 20.0, 2),
+                    "td_timing_err_ms": round(float(td_err_sum[i_e] / td_err_cnt[i_e]) * 20.0, 2) if td_err_cnt[i_e] else "",
+                    "lo_timing_err_ms": round(float(lo_err_sum[i_e] / lo_err_cnt[i_e]) * 20.0, 2) if lo_err_cnt[i_e] else "",
                     "premature_contact_steps": int(premature_hits[i_e]),
                     "loaded_scuff_steps": int(scuff_hits[i_e]),
                     "sidewall_collision_steps": int(sidewall_hits[i_e]),
                     "safety_floor_contact_steps": int(floor_hits[i_e]),
                     "reference_fault": int(bool(ref_faulted[i_e])),
+                    "physics_fault": int(bool(physics_faulted[i_e])),
                 })
             if record_media:
                 media_tracks[group_name] = {k: np.stack(v, axis=0) for k, v in rec.items()}
+                media_tracks[group_name]["survived_steps"] = survived_steps.cpu().numpy()
     finally:
         env.close()
 

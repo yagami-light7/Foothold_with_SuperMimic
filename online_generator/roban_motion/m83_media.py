@@ -39,12 +39,14 @@ GROUP_COLORS = {
     "A_dense": "#457b9d",
     "B_sparse": "#2a9d8f",
     "C_sparse_cut": "#e76f51",
+    "C_sparse_delayed_cut": "#e76f51",
     "Init_M76_NoTerrain": "#94a3b8",
 }
 GROUP_LABELS = {
     "A_dense": "A: Dense CNN WM",
     "B_sparse": "B: TGI Sparse WM",
     "C_sparse_cut": "C: Sparse WM + GradCut",
+    "C_sparse_delayed_cut": "C: Sparse + Delayed Cut",
     "Init_M76_NoTerrain": "Init (Zero-shot)",
 }
 
@@ -129,14 +131,16 @@ def render_m83_figures(out_dir: Path):
             names = [GROUP_LABELS.get(r["group"], r["group"]) for r in ev_sum]
             x = np.arange(len(names))
             cols = [GROUP_COLORS.get(r["group"], "#64748b") for r in ev_sum]
-            strict = [float(r["strict_footstep_rate"]) * 100.0 for r in ev_sum]
+            strict = [float(r["strict_footstep_rate"]) * 100.0 if r["strict_footstep_rate"] else np.nan for r in ev_sum]
             falls = [float(r["episode_fall_rate"]) * 100.0 for r in ev_sum]
             surv_steps = [float(r["mean_survived_steps"]) for r in ev_sum]
             covs = [float(r["support_coverage"]) * 100.0 for r in ev_sum]
-            if max(strict) > 0.0:
+            if np.isfinite(strict).any():
                 axes[0].bar(x, strict, color=cols, width=0.52)
                 for i, v in enumerate(strict):
-                    axes[0].text(i, v + 2, f"{v:.1f}%", ha="center", fontsize=8.5, fontweight="bold")
+                    axes[0].text(i, v + 2 if np.isfinite(v) else 2,
+                                 f"{v:.1f}%" if np.isfinite(v) else "N/A",
+                                 ha="center", fontsize=8.5, fontweight="bold")
                 axes[0].set_ylabel("Strict Footstep Rate (%)"); axes[0].set_ylim(0, 115); axes[0].set_title("Holdout Strict Footstep Success", fontweight="bold")
 
                 axes[1].bar(x, falls, color=cols, width=0.52)
@@ -204,14 +208,15 @@ def render_m83_figures(out_dir: Path):
 # 2. 视频 1：abc_comparison.mp4 — A/B/C 同场景并排运动对比
 # =============================================================================
 
-def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str, np.ndarray]]):
-    avail = [g for g in ("A_dense", "B_sparse", "C_sparse_cut") if g in media_tracks]
+def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str, np.ndarray]], *,
+                                milestone="M8.3", seed=83099, filename="abc_comparison.mp4", max_frames=200):
+    avail = list(media_tracks)
     if not avail:
         return
     print("[M8.3 MEDIA 1/3] 渲染 abc_comparison.mp4...", flush=True)
     robot = RobanModel()
     fonts = _fonts()
-    v_path = out_dir / "videos/abc_comparison.mp4"
+    v_path = out_dir / "videos" / filename
     v_path.parent.mkdir(parents=True, exist_ok=True)
     if v_path.is_file():
         v_path.unlink()
@@ -225,18 +230,16 @@ def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str,
         for sc_idx, sc_title in sc_list:
             # 取三组中最长有效帧数，已跌倒的组定格在末帧并显式标注，避免短命组截断其它组的完整演示
             n_frames = max(media_tracks[g]["root_pos"].shape[0] for g in avail)
-            step_stride = 1 if n_frames <= 80 else 2
-            repeat_n = 2 if n_frames <= 80 else 1
-            for i in range(0, min(n_frames, 200), step_stride):
+            for i in range(0, min(n_frames, max_frames) if max_frames else n_frames, 2):
                 img = Image.new("RGB", (W, H), "#0f172a")
                 draw = ImageDraw.Draw(img)
-                draw.text((28, 16), f"M8.3 Paired A / B / C Holdout Comparison | {sc_title}", font=fonts[0], fill="#f8fafc")
-                draw.text((28, 56), f"Same Initial State, Same Random Seed (83099), Same Cylinders, Same Camera | t = {i * DT:.2f}s (step {i+1}/{n_frames})", font=fonts[2], fill="#94a3b8")
+                draw.text((28, 16), f"{milestone} Paired Holdout | {sc_title}", font=fonts[0], fill="#f8fafc")
+                draw.text((28, 56), f"Same initial state, seed {seed}, same cylinders | t = {i * DT:.2f}s (step {i+1}/{n_frames})", font=fonts[2], fill="#94a3b8")
 
                 for col_i, g in enumerate(avail):
                     d = media_tracks[g]
-                    g_len = d["root_pos"].shape[0]
-                    gi = min(i, g_len - 1)
+                    g_len = int(d["survived_steps"][sc_idx]) if "survived_steps" in d else len(d["root_pos"])
+                    gi = min(i, max(g_len - 1, 0))
                     ended = i >= g_len
                     x0 = 24 + col_i * (panel_w + 18)
                     poses = dict(
@@ -263,8 +266,7 @@ def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str,
                     # 底部状态条
                     draw.text((x0 + 8, 1002), f"Root Z={center[2]:.2f}m | X={center[0]:.2f}m | Step {gi+1}/{g_len}", font=fonts[2], fill="#cbd5e1")
                 arr = np.asarray(img)
-                for _ in range(repeat_n):
-                    writer.write(arr)
+                writer.write(arr)
     scene.renderer.close()
 
 

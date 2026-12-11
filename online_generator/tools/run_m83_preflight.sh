@@ -9,6 +9,12 @@ peer="${M77_PEER_DIR:-$foothold/MySupermimic}"
 history="${M77_HISTORY_OUTPUTS:-$foothold/Humanoid_Online_Motion_Generator/outputs}"
 assets="${M77_PMT_ASSETS:-$foothold/PMT/library/model/roban_s22_0901}"
 cache="${M83_CACHE_DIR:-${TMPDIR:-/tmp}/roban-m82-cache}"
+entry=( -m roban_motion.m83_trainer preflight )
+if [[ "${1:-}" == m831 ]]; then
+  shift
+  output="${M83_OUTPUT_DIR:-$root/outputs/m8_3_1}"
+  entry=( -m roban_motion.m831_diagnostics )
+fi
 mkdir -p "$output" "$cache/warp" "$cache/cuda" "$cache/triton" "$cache/inductor"
 
 project=/workspace/Foothold/Humanoid_Online_Motion_Generator
@@ -23,6 +29,7 @@ exec docker run --rm --network none --gpus "device=${M83_GPU:-0}" --shm-size=2g 
   --mount "type=bind,src=$history,dst=$project/outputs,readonly" \
   --mount "type=bind,src=$root/outputs/m7_6,dst=/m76,readonly" \
   --mount "type=bind,src=$root/outputs/m7_7,dst=/m77,readonly" \
+  --mount "type=bind,src=$root/outputs/m8_3,dst=/m83_history,readonly" \
   --mount "type=bind,src=$output,dst=/m83_out" \
   --mount "type=bind,src=$cache,dst=/cache" \
   --env "PYTHONPATH=$project:$mimic" \
@@ -36,4 +43,4 @@ exec docker run --rm --network none --gpus "device=${M83_GPU:-0}" --shm-size=2g 
   --env TORCHINDUCTOR_CACHE_DIR=/cache/inductor --env CUDA_CACHE_PATH=/cache/cuda \
   --env TRITON_CACHE_DIR=/cache/triton --env HOME=/cache \
   --workdir "$project" --entrypoint python \
-  "${M83_IMAGE:-supermimic:latest}" -u -m roban_motion.m83_trainer preflight --output /m83_out "$@"
+  "${M83_IMAGE:-supermimic:latest}" -u "${entry[@]}" --output /m83_out "$@"

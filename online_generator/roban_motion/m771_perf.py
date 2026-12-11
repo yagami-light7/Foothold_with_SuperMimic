@@ -57,8 +57,9 @@ class PerfToggles:
 class GpuMonitor:
     """后台低频采样 nvidia-smi GPU 利用率与显存，不阻塞训练主线程。"""
 
-    def __init__(self, interval_s=0.25):
+    def __init__(self, interval_s=0.25, device_index=None):
         self.interval_s = interval_s
+        self.device_index = device_index
         self._stop = threading.Event()
         self._thread = None
         self.utils = []
@@ -67,8 +68,9 @@ class GpuMonitor:
     def _loop(self):
         while not self._stop.is_set():
             try:
+                device = ["-i", str(self.device_index)] if self.device_index is not None else []
                 out = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+                    ["nvidia-smi", *device, "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
                     text=True,
                     timeout=1.5,
                 ).strip()

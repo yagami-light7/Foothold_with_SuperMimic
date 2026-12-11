@@ -13,6 +13,7 @@ from argparse import ArgumentParser
 import csv
 import json
 import math
+import os
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -44,7 +45,8 @@ from .m83_networks import (
     fair_init_ab_world_models,
     run_gradient_cut_unit_tests,
 )
-from .m83_terrain_window import compute_contact_audit_metrics, run_infrastructure_validation
+from .m83_terrain_window import run_infrastructure_validation
+from .m831_validation import replay_coverage, summarize_horizon, validation_windows
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -64,7 +66,9 @@ def load_m83_cfg(group: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 def resolve_source_checkpoint(cfg: dict[str, Any]) -> Path:
     """定位公共历史 M7.6/M7.7 checkpoint（兼容容器 /m76 挂载与本地路径）。"""
+    override = os.environ.get("M77_M76_OUTPUT")
     candidates = [
+        *([Path(override) / "checkpoints/best_unified_final.pt"] if override else []),
         Path("/m76/checkpoints/best_unified_final.pt"),
         PROJECT / cfg["source_checkpoint"],
     ]
@@ -211,7 +215,8 @@ class M83Learner:
                 return cat(starts), cat(histories), ticket
         raise RuntimeError("Replay 中没有足够的有效 16 步想象起点")
 
-    def imagined_rollout(self, start, history, ticket, end, *, timing_split: dict[str, float] | None = None):
+    def imagined_rollout(self, start, history, ticket, end, *, timing_split: dict[str, float] | None = None,
+                         probes=None):
         """执行 H=16 步想象展开：仅读起点不可变地形快照、按预测状态重查地形、C 组应用 Contact-event Gradient Cut。"""
         f, ep = start["f"], start["ep_step"]
         state = unflatten_state(start["s"])
@@ -251,7 +256,10 @@ class M83Learner:
                 )
                 unsp_shares.append(u0)
 
+            old_state = state
             state, c_logits = self.wm.step_with_contact(state, a_exec, xi, terr_in)
+            if probes is not None:
+                probes["states"].append((old_state, state))
             c_probs.append(torch.sigmoid(c_logits).detach())
 
             if self.gradient_cut:
@@ -309,7 +317,7 @@ class M83Learner:
         if self.gradient_cut:
             c_seq = torch.stack(c_probs, dim=0)     # [H+1, B, 2]
             u_seq = torch.stack(unsp_shares, dim=0) # [H+1, B, 2]
-            cut_events, _, _ = detect_contact_cut_events(
+            cut_events, event_scores, _ = detect_contact_cut_events(
                 c_seq, u_seq, event_threshold=float(self.cut_cfg["event_threshold"])
             )
             mean_unsp = u_seq[1:].mean()
@@ -319,6 +327,9 @@ class M83Learner:
         )
         actor_loss = -(immediate + self.beta * bootstrap).mean()
         diag["mean_unsupported_share"] = mean_unsp
+        if probes is not None:
+            probes.update(immediate=immediate, bootstrap=bootstrap, rewards=reward, actions=actions,
+                          event_scores=event_scores if self.gradient_cut else None)
         return actor_loss, feat_all_grad.detach(), reward.detach(), terminal.detach(), diag
 
     @torch.no_grad()
@@ -384,6 +395,7 @@ class M83Learner:
                     actor_fwd_s = perf_counter() - t0
                 pi_loss_val = float(loss_pi.detach())
                 if actor:
+                    before_params = [p.detach().clone() for p in self.pi.parameters()] if measure_split else None
                     if measure_split:
                         t1 = perf_counter()
                     self.opt_pi.zero_grad(set_to_none=True)
@@ -391,6 +403,10 @@ class M83Learner:
                     gn = torch.nn.utils.clip_grad_norm_(self.pi.parameters(), 1.0)
                     torch.nn.utils.clip_grad_value_(self.pi.parameters(), 0.1)
                     self.opt_pi.step()
+                    if before_params is not None:
+                        timing["actor_update_norm"] = float(torch.stack([
+                            (p.detach()-old).square().sum() for p,old in zip(self.pi.parameters(),before_params,strict=True)
+                        ]).sum().sqrt())
                     if measure_split:
                         torch.cuda.synchronize(self.device)
                         actor_bwd_s = perf_counter() - t1
@@ -433,6 +449,8 @@ class M83Learner:
             "grad_clipped": grad_clipped,
             "cut_trigger_rate": float(diag["cut_trigger_rate"].detach()),
             "mean_effective_horizon": float(diag["mean_effective_horizon"].detach()),
+            "k0_cut_ratio": float((diag["effective_horizons"] == 0).float().mean()),
+            "actor_update_norm": timing.get("actor_update_norm", ""),
             "mean_unsupported_share": float(diag["mean_unsupported_share"].detach()),
             "mean_bootstrap_value": float(diag["mean_bootstrap_value"].detach()),
             "wm_fwd_ms": wm_fwd_s * 1e3,
@@ -450,12 +468,12 @@ class M83Learner:
 
 def _load_task_source(device: str):
     """加载 Roban 任务契约与参考 motion（兼容容器 M77_TASK_CONTRACT 挂载）。"""
-    import os
     contract_path = Path(os.environ.get("M77_TASK_CONTRACT", str(PROJECT / "outputs/m7_7/deployment/roban_task_contract.pt")))
     return m73_source(device, m77_config(), checkpoint=contract_path)
 
 
-def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32, 128, 256, 512)):
+def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32, 128, 256, 512),
+                  fair=False, physical_gpu=None):
     cfg_a, m82_cfg = load_m83_cfg("A_dense")
     dev = torch.device(device)
     torch.cuda.init()
@@ -488,7 +506,8 @@ def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32,
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(dev)
             base_cfg, _ = load_m83_cfg("A_dense")
-            base_cfg["training"]["buffer_steps"] = 64
+            if not fair:
+                base_cfg["training"]["buffer_steps"] = 64
             env = CylinderTrainingEnv(batch, base_cfg, m82_cfg, original, motion, pars, device=device, seed=183)
             actor_fill, _, _ = load_shared_actor_and_critic(base_cfg, original, pars, dev)
             for _ in range(24):
@@ -497,10 +516,11 @@ def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32,
 
             for group in ("A_dense", "B_sparse", "C_sparse_cut"):
                 g_cfg, _ = load_m83_cfg(group)
-                g_cfg["training"]["buffer_steps"] = 64
-                g_cfg["training"]["wm_batch"] = min(256, max(32, batch))
-                g_cfg["training"]["pi_batch"] = min(256, max(32, batch))
-                g_cfg["training"]["wm_batches"] = 2
+                g_cfg["training"]["buffer_steps"] = base_cfg["training"]["buffer_steps"]
+                if not fair:
+                    g_cfg["training"]["wm_batch"] = min(256, max(32, batch))
+                    g_cfg["training"]["pi_batch"] = min(256, max(32, batch))
+                    g_cfg["training"]["wm_batches"] = 2
                 torch.cuda.reset_peak_memory_stats(dev)
                 actor, critic, _ = load_shared_actor_and_critic(g_cfg, original, pars, dev)
                 wm_a, wm_b = fair_init_ab_world_models(183, dev)
@@ -511,17 +531,17 @@ def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32,
                 for _ in range(2):
                     learner.update(actor=True, measure_split=False)
 
-                mon = GpuMonitor(interval_s=0.2)
+                mon = GpuMonitor(interval_s=0.2, device_index=physical_gpu)
                 mon.start()
                 torch.cuda.synchronize(dev)
                 n_rep = 5
-                roll_ms, upd_list = [], []
+                roll_ms, upd_list, roll_parts = [], [], {}
                 valid_before = env.valid_transitions
                 t_wall0 = perf_counter()
                 for _ in range(n_rep):
                     t_r0 = perf_counter()
                     for _ in range(2):
-                        env.step(actor, action_noise=0.05)
+                        env.step(actor, action_noise=0.05, timing=roll_parts)
                     torch.cuda.synchronize(dev)
                     roll_ms.append((perf_counter() - t_r0) * 1e3)
                     upd_list.append(learner.update(actor=True, measure_split=True))
@@ -549,6 +569,7 @@ def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32,
                     "peak_vram_mib": round(peak_mib, 1),
                     "cut_trigger_rate": round(float(np.mean([u["cut_trigger_rate"] for u in upd_list])), 4),
                     "mean_eff_horizon": round(float(np.mean([u["mean_effective_horizon"] for u in upd_list])), 2),
+                    **{name+"_ms": round(1e3*value/(2*n_rep),2) for name,value in roll_parts.items()},
                 }
                 bench_rows.append(row)
                 print(
@@ -560,7 +581,7 @@ def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32,
                 del learner, actor, critic, wm
                 torch.cuda.empty_cache()
         except torch.cuda.OutOfMemoryError:
-            print(f"  [PREFLIGHT B{batch}] 显存超出 8 GB (OOM)，如实记录", flush=True)
+            print(f"  [PREFLIGHT B{batch}] 设备显存不足", flush=True)
             for group in ("A_dense", "B_sparse", "C_sparse_cut"):
                 if not any(r["batch"] == batch and r["group"] == group for r in bench_rows):
                     bench_rows.append({"batch": batch, "group": group, "status": "OOM"})
@@ -571,7 +592,8 @@ def run_preflight(out_dir: Path, device: str, *, batches: tuple[int, ...] = (32,
             torch.cuda.empty_cache()
 
     write_csv(out_dir / "preflight/preflight_benchmark.csv", bench_rows)
-    write_csv(out_dir / "benchmarks/abc_timing_breakdown.csv", bench_rows)
+    if not fair:
+        write_csv(out_dir / "benchmarks/abc_timing_breakdown.csv", bench_rows)
     print(f"[PREFLIGHT DONE] infra={infra['passed']} | grad_tests={grad_res['passed_tests']}/{grad_res['total_tests']} | rows={len(bench_rows)}", flush=True)
 
 
@@ -601,9 +623,16 @@ def _collect_shared_wm_dataset(cfg: dict[str, Any], m82_cfg: dict[str, Any], ori
 
     print(f"[WM PRETRAIN] 开始采集公共真实 Newton 数据集 ({n_envs} envs × {n_steps} steps)...", flush=True)
     t0 = perf_counter()
+    # 分段重建地形。固定采集课程，避免 step 内的训练进度覆盖指定阶段。
+    env.curriculum.update_stage = lambda _: env.curriculum.stage
+    original_sample = env.curriculum.sample_spec
+    stages = {i*n_steps//4: i for i in range(4)}
     for step_i in range(n_steps):
-        # 周期轮换课程阶段，确保单个公共数据集完整覆盖 Stage 1/2/3 与正常/部分支撑/侧碰/跌落工况
-        env.curriculum.stage = 1 + (step_i // (n_steps // 3)) % 3
+        if step_i in stages:
+            stage = stages[step_i]
+            env.curriculum.stage = max(1, stage)
+            env.curriculum.sample_spec = original_sample if stage else lambda *a, **kw: None
+            env.reset_envs(env.pmg.generator.envs)
         noise = 0.04 if (step_i % 3 == 0) else 0.14
         env.step(actor, action_noise=noise, record_replay=True, allow_dynamic_replan=True)
         if (step_i + 1) % 80 == 0:
@@ -628,7 +657,7 @@ def _collect_shared_wm_dataset(cfg: dict[str, Any], m82_cfg: dict[str, Any], ori
 def _sample_split_windows(env: CylinderTrainingEnv, env_pool: torch.Tensor, batch_size: int, k: int, gen: torch.Generator):
     """仅从指定环境集合（Train 或 Val）中采样连续无跨 Episode 的 k 步窗口。"""
     rep = env.replay
-    max_t = rep.size - k
+    max_t = rep.size - k + 1
     idx_e = torch.randint(0, len(env_pool), (batch_size,), generator=gen, device=env.device)
     envs = env_pool[idx_e]
     t0 = torch.randint(0, max_t, (batch_size,), generator=gen, device=env.device)
@@ -638,8 +667,9 @@ def _sample_split_windows(env: CylinderTrainingEnv, env_pool: torch.Tensor, batc
     ep = rep.data["episode"][rows, e2]
     ticks = rep.data["ep_step"][rows, e2]
     done = rep.data["done"][rows, e2]
-    cont = (ticks[:, 0:1] >= 0)
-    step_ok = (~done[:, :-1]) & (ticks[:, 1:] == ticks[:, :-1] + 1) & (ep[:, 1:] == ep[:, :-1]) & (ticks[:, 1:] >= 0)
+    valid_row = ticks >= 0
+    cont = valid_row[:, :1] & (ticks[:, 0:1] >= 0)
+    step_ok = valid_row[:, 1:] & (~done[:, :-1]) & (ticks[:, 1:] == ticks[:, :-1] + 1) & (ep[:, 1:] == ep[:, :-1]) & (ticks[:, 1:] >= 0)
     mask = torch.cumprod(torch.cat((cont.float(), step_ok.float()), dim=-1), dim=-1)
     valid = mask.bool()
 
@@ -669,22 +699,23 @@ def _evaluate_wm_horizons(
     *,
     num_windows: int = 128,
     save_rollout: bool = False,
+    fixed_windows=None,
+    terrain=None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, np.ndarray] | None]:
     """在独立验证集上执行 1/4/8/16/32 步纯开环预测评估（每步基于预测状态重查不可变历史地形），含正常 vs 异常接触分层误差。"""
     wm.eval()
     max_h = max(horizons)
-    gen = torch.Generator(device=env.device).manual_seed(999183)
-    # 采样足量 32 步窗口并过滤出全长合法（未跨 Reset）的验证轨迹
-    win = _sample_split_windows(env, val_env_ids, num_windows * 3, max_h, gen)
-    full_ok = (win["mask"][:, -1] > 0.5).nonzero(as_tuple=True)[0][:num_windows]
-    if len(full_ok) < 8:
-        # 若 32 步全长窗口偏少，使用所有长度 >= 8 的窗口并按有效掩码统计
-        full_ok = (win["mask"][:, min(7, max_h - 1)] > 0.5).nonzero(as_tuple=True)[0][:num_windows]
-    w = {k: v[full_ok] for k, v in win.items()}
-    B = len(full_ok)
+    w = validation_windows(env, val_env_ids, horizons, num_windows) if fixed_windows is None else fixed_windows
+    B = len(w["env_id"])
+    if not B:
+        return [dict(wm_type=wm_type, horizon=h, val_windows=0, actual_predicted_steps="") for h in horizons], {}, None
 
-    # 起点不可变历史快照（已受 eval32_protect_steps=40 保护）
-    terr = env.terrain_snapshots.terrain_at(w["snap_row"][:, 0], w["env_id"])
+    def terrain_at(k):
+        if terrain is not None:
+            return terrain[k]
+        # 历史现场每个转移使用当步地形。无效后缀不进入统计，查询最后合法地形以避免越界。
+        offset = torch.minimum(w["lengths"] - 1, torch.full_like(w["lengths"], k)).clamp_min(0)
+        return env.terrain_snapshots.terrain_at((w["snap_row"] + offset) % env.terrain_snapshots.T, w["env_id"])
     s_pred = unflatten_state(w["s"][:, 0])
 
     # 逐帧记录预测状态、真实状态、接触概率与异常接触掩码
@@ -697,13 +728,15 @@ def _evaluate_wm_horizons(
     std = torch.maximum(wm.out_norm.std(), state_error_floor(env.device))
     t_q_ms = 0.0
     for k in range(max_h):
+        terr = terrain_at(k)
         tq0 = perf_counter()
         fp_p, fr_p, _, _ = env.terrain_reward.foot_state(s_pred)
         if wm_type == "dense":
             t_in = terr.query_dense_grid((s_pred[0], s_pred[1]), surrogate_grad=False)
         else:
             t_in = terr.query_sparse_grid((s_pred[0], s_pred[1]), (fp_p, fr_p), pose_source="predicted", surrogate_grad=False).features
-        torch.cuda.synchronize(env.device)
+        if env.device.type == "cuda":
+            torch.cuda.synchronize(env.device)
         t_q_ms += (perf_counter() - tq0) * 1e3
 
         s_pred, c_logits = wm.step_with_contact(s_pred, w["a_exec"][:, k], normalize_xi(w["xi"][:, k]), t_in)
@@ -747,53 +780,20 @@ def _evaluate_wm_horizons(
             gt_track["foot_pos"].append(fp_gt[:2].cpu().numpy())
             gt_track["c_true"].append(w["contact_t1"][:2, k].cpu().numpy())
 
-    mask_mat = w["mask"].transpose(0, 1)  # [max_h, B]
-    rp_m = torch.stack(root_p_err_sq, 0)
-    rr_m = torch.stack(root_r_err_sq, 0)
-    q_m = torch.stack(q_err_sq, 0)
-    qd_m = torch.stack(qd_err_sq, 0)
-    fp_m = torch.stack(foot_p_err_sq, 0)
-    fr_m = torch.stack(foot_r_err_sq, 0)
-    cl_m = torch.stack(clear_err_sq, 0)
-    sn_m = torch.stack(state_norm_sq, 0)
-    cp_m = torch.stack(c_prob_seq, 0)
-    ct_m = torch.stack(c_true_seq, 0)
-    abn_m = torch.stack(abn_mask_seq, 0)
-
-    def _masked_rmse(mat: torch.Tensor, m: torch.Tensor) -> float:
-        denom = m.sum().clamp_min(1.0)
-        return float(torch.sqrt((mat * m).sum() / denom))
-
-    horizon_rows: list[dict[str, Any]] = []
-    for h in horizons:
-        mh = mask_mat[:h]
-        cm = compute_contact_audit_metrics(cp_m[:h], ct_m[:h])
-        abn_h = mh * abn_m[:h].float()
-        norm_h = mh * (~abn_m[:h]).float()
-        horizon_rows.append({
-            "wm_type": wm_type,
-            "horizon": h,
-            "val_windows": B,
-            "state_norm_rmse": round(_masked_rmse(sn_m[:h], mh), 4),
-            "root_pos_rmse_mm": round(_masked_rmse(rp_m[:h], mh) * 1000.0, 2),
-            "root_ori_rmse_deg": round(math.degrees(_masked_rmse(rr_m[:h], mh)), 2),
-            "joint_pos_rmse_rad": round(_masked_rmse(q_m[:h], mh), 4),
-            "joint_vel_rmse_rad_s": round(_masked_rmse(qd_m[:h], mh), 4),
-            "foot_pos_rmse_mm": round(_masked_rmse(fp_m[:h], mh) * 1000.0, 2),
-            "foot_ori_rmse_deg": round(math.degrees(_masked_rmse(fr_m[:h], mh)), 2),
-            "foot_clear_rmse_mm": round(_masked_rmse(cl_m[:h], mh) * 1000.0, 2),
-            "normal_contact_foot_rmse_mm": round(_masked_rmse(fp_m[:h], norm_h) * 1000.0, 2),
-            "abnormal_contact_foot_rmse_mm": round(_masked_rmse(fp_m[:h], abn_h) * 1000.0, 2),
-            "contact_precision": cm["precision"],
-            "contact_recall": cm["recall"],
-            "contact_f1": cm["f1"],
-            "contact_fpr": cm["fpr"],
-            "contact_fnr": cm["fnr"],
-            "td_timing_err_ms": cm["touchdown_timing_err_ms"],
-        })
-
+    errs = {key: torch.stack(values)*scale**2 for key, values, scale in (
+        ("root_pos_rmse_mm", root_p_err_sq, 1000.), ("root_ori_rmse_deg", root_r_err_sq, 180/math.pi),
+        ("joint_pos_rmse_rad", q_err_sq, 1.), ("joint_vel_rmse_rad_s", qd_err_sq, 1.),
+        ("foot_pos_rmse_mm", foot_p_err_sq, 1000.), ("foot_ori_rmse_deg", foot_r_err_sq, 180/math.pi),
+        ("foot_clear_rmse_mm", clear_err_sq, 1000.), ("state_norm_rmse", state_norm_sq, 1.))}
+    horizon_rows = [
+        dict(wm_type=wm_type, **summarize_horizon(
+            h, w["lengths"], errs, torch.stack(c_prob_seq), torch.stack(c_true_seq), w["contact_t"][:, 0],
+            torch.stack(abn_mask_seq), w["term"].T, w["timeout"].T))
+        for h in horizons
+    ]
     rollout_dump = None
     if save_rollout:
+        terr = terrain_at(0)
         rollout_dump = {
             **{f"pred_{k}": np.stack(v, axis=0) for k, v in pred_track.items()},
             **{f"gt_{k}": np.stack(v, axis=0) for k, v in gt_track.items()},
@@ -822,29 +822,30 @@ def run_wm_pretraining(out_dir: Path, device: str, *, updates_override: int | No
     env, train_envs, val_envs = _collect_shared_wm_dataset(cfg_a, m82_cfg, original, motion, pars, device)
 
     try:
+        pre_dir = out_dir / "wm_pretraining"
+        pre_dir.mkdir(parents=True, exist_ok=True)
+        write_csv(pre_dir / "replay_coverage.csv",
+                  [dict(split=split, **replay_coverage(env, ids))
+                   for split, ids in (("train", train_envs), ("validation", val_envs))])
         # 1) 公平初始化 A/B，并在同一训练集上预先拟合各自的物理/稀疏输入归一化与共享目标归一化
         wm_a, wm_b = fair_init_ab_world_models(int(cfg_a["seed"]), dev)
         gen_norm = torch.Generator(device=dev).manual_seed(int(cfg_a["seed"]) + 11)
         with torch.no_grad():
             for _ in range(32):
                 w_n = _sample_split_windows(env, train_envs, batch_size, 1, gen_norm)
-                s0 = unflatten_state(w_n["s"][:, 0])
-                s1 = unflatten_state(w_n["s1"][:, 0])
-                a0 = w_n["a_exec"][:, 0]
-                xi0 = normalize_xi(w_n["xi"][:, 0])
+                valid = w_n["mask"][:, 0].bool()
+                s0 = unflatten_state(w_n["s"][valid, 0])
+                s1 = unflatten_state(w_n["s1"][valid, 0])
+                a0 = w_n["a_exec"][valid, 0]
+                xi0 = normalize_xi(w_n["xi"][valid, 0])
                 phys0 = wm_a.physical_inputs(s0, a0, xi0)
                 tgt0 = wm_a.targets(s0, s1)
-                terr0 = env.terrain_snapshots.terrain_at(w_n["snap_row"][:, 0], w_n["env_id"])
-                fp0, fr0, _, _ = env.terrain_reward.foot_state(s0)
-                sp0 = terr0.query_sparse_grid((s0[0], s0[1]), (fp0, fr0), pose_source="actual", surrogate_grad=False).features
                 wm_a.in_norm.update(phys0)
                 wm_a.out_norm.update(tgt0)
                 wm_b.in_norm.update(phys0)
                 wm_b.out_norm.update(tgt0)
 
         # 2) 使用完全相同的采样序列与训练预算分别训练 A (Dense) 与 B (Sparse)
-        pre_dir = out_dir / "wm_pretraining"
-        pre_dir.mkdir(parents=True, exist_ok=True)
         summary_rows: list[dict[str, Any]] = []
         horizon_all: list[dict[str, Any]] = []
         rollout_dumps: dict[str, dict[str, np.ndarray]] = {}
@@ -909,7 +910,8 @@ def run_wm_pretraining(out_dir: Path, device: str, *, updates_override: int | No
             train_wall_s = perf_counter() - t_all0
             peak_mib = torch.cuda.max_memory_allocated(dev) / 2**20
             ckpt_path = pre_dir / (f"wm_a_dense.pt" if wm_type == "dense" else "wm_b_sparse.pt")
-            torch.save({"wm": wm.state_dict(), "wm_type": wm_type, "updates": updates, "seed": int(cfg_a["seed"])}, ckpt_path)
+            torch.save({"wm": wm.state_dict(), "wm_type": wm_type, "updates": updates, "seed": int(cfg_a["seed"]),
+                        "physics_clock": "8x2.5ms"}, ckpt_path)
 
             h_rows, q_eval, dump = _evaluate_wm_horizons(
                 wm, wm_type, env, val_envs, list(wp["eval_horizons"]), num_windows=96, save_rollout=True
@@ -1142,7 +1144,7 @@ def run_evaluation_and_media(out_dir: Path, device: str, *, render_media: bool =
             "episode_fall_rate": round(sum(r["fell"] for r in sub) / n_ep, 4),
             "full_completion_rate": round(sum(r["completed"] for r in sub) / n_ep, 4),
             "mean_survived_steps": round(float(np.mean([r["survived_steps"] for r in sub])), 1),
-            "strict_footstep_rate": round(ok_st / max(tot_st, 1), 4),
+            "strict_footstep_rate": round(ok_st / tot_st, 4) if tot_st else "",
             "foot_pos_rmse_mm": round(float(np.mean([r["foot_pos_rmse_mm"] for r in sub])), 2),
             "foot_ori_rmse_deg": round(float(np.mean([r["foot_ori_rmse_deg"] for r in sub])), 2),
             "support_coverage": round(float(np.mean([r["support_coverage"] for r in sub])), 4),
@@ -1158,7 +1160,7 @@ def run_evaluation_and_media(out_dir: Path, device: str, *, render_media: bool =
     for row in summary:
         print(
             f"  [EVAL {row['group']}] surv={row['episode_survival_rate']:.2f} fall={row['episode_fall_rate']:.2f} "
-            f"strict_step={row['strict_footstep_rate']:.2f} foot_rmse={row['foot_pos_rmse_mm']}mm cov={row['support_coverage']:.3f}",
+            f"strict_step={row['strict_footstep_rate'] if row['strict_footstep_rate'] != '' else 'N/A'} foot_rmse={row['foot_pos_rmse_mm']}mm cov={row['support_coverage']:.3f}",
             flush=True,
         )
 

@@ -280,7 +280,7 @@ class ProceduralMotionGenerator:
     def reset_envs(
         self,
         env_ids: torch.Tensor,
-        specs: list[GaitCommandSpec],
+        specs: list[GaitCommandSpec | None],
         rng: np.random.Generator,
         *,
         command_switches: dict[int, tuple[int, GaitCommandSpec]] | None = None,
@@ -314,7 +314,11 @@ class ProceduralMotionGenerator:
         all_seqs: list[list[PlannedStep]] = []
         for local_i, (e, spec) in enumerate(zip(env_ids.tolist(), specs, strict=True)):
             sw = None if command_switches is None else command_switches.get(local_i)
-            seq, _ = self.sampler.sample_sequence(spec, rng, start_tick=28, stats=self.sampling_stats, command_switch=sw)
+            # 固定站立只使用初始双柱，零命令下无需人为制造落脚。
+            if spec is None:
+                seq = []
+            else:
+                seq, _ = self.sampler.sample_sequence(spec, rng, start_tick=28, stats=self.sampling_stats, command_switch=sw)
             self.pending_steps[e] = deque(seq)
             self.submitted_steps[e] = []
             self.history_steps[e].clear()
@@ -395,7 +399,7 @@ class ProceduralMotionGenerator:
         self._submit_due_for_envs(env_ids)
         self.generator.ensure_future()
 
-    def _replenish_envs(self, env_ids_list: list[int], rng: np.random.Generator):
+    def _replenish_envs(self, env_ids_list: list[int], rng: np.random.Generator, sample_spec=None):
         """流式无扰动续采：直接在待提交队列末尾按精确尾步状态追加新足步段，不取消任何柱子。"""
         for e in env_ids_list:
             tail_step = self.pending_steps[e][-1] if self.pending_steps[e] else (
@@ -404,9 +408,14 @@ class ProceduralMotionGenerator:
             if tail_step is None or tail_step.tail_state is None:
                 continue
             tail = tail_step.tail_state
-            spec = self.sampler.sample_random_command(
-                rng, num_steps=8, current_z=tail.last_top_z, stop_at_end=False
-            )
+            if sample_spec is None:
+                spec = self.sampler.sample_random_command(
+                    rng, num_steps=8, current_z=tail.last_top_z, stop_at_end=False
+                )
+            else:
+                spec = sample_spec(rng, num_steps=8, current_z=tail.last_top_z)
+                if spec is None or (self.env_specs[e] is not None and self.env_specs[e].stop_at_end):
+                    continue
             seq, _ = self.sampler.sample_sequence(
                 spec, rng, tail_state=tail, start_tick=tail.prev_touchdown + 4, stats=self.sampling_stats
             )
@@ -421,6 +430,8 @@ class ProceduralMotionGenerator:
         *,
         actual_contact_slots: torch.Tensor | None = None,
         auto_replenish_rng: np.random.Generator | None = None,
+        replenish_spec=None,
+        timing=None,
     ) -> torch.Tensor:
         """推进 1 个 50 Hz 控制步：推进参考指针 → 更新柱子生命周期 → 补发未来足步 → 补窗。"""
         self._step_counter += 1
@@ -436,7 +447,11 @@ class ProceduralMotionGenerator:
         if auto_replenish_rng is not None:
             need_more = [e for e in g.envs[active_mask].tolist() if len(self.pending_steps[e]) <= 3]
             if need_more:
-                self._replenish_envs(need_more, auto_replenish_rng)
+                from time import perf_counter
+                started = perf_counter() if timing is not None else 0.
+                self._replenish_envs(need_more, auto_replenish_rng, replenish_spec)
+                if timing is not None:
+                    timing["goal_first_sampling"] = timing.get("goal_first_sampling", 0.) + perf_counter()-started
 
         self._submit_due_for_envs(g.envs[active_mask], force=False)
         ready = g.ensure_future()
