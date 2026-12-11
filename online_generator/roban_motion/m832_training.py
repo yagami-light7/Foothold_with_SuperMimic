@@ -256,7 +256,10 @@ def run(args):
     cfg, _ = config(GROUPS[0])
     a, b, c = GROUPS
     if args.benchmark:
-        save_period(args, args.benchmark, "benchmark", 10**9, benchmark=True)
+        group = args.benchmark
+        print(f"{group} B{args.batch} 短测开始", flush=True)
+        save_period(args, group, "benchmark", 10**9, benchmark=True)
+        print(f"{group} B{args.batch} 短测结果已保存", flush=True)
         return
     adapt, branch, joint = (128, 32, 128) if args.smoke else (
         cfg["adaptation_transitions"], cfg["branch_transitions"], cfg["joint_transitions"])

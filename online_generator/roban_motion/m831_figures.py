@@ -122,13 +122,24 @@ def render_figures(out, history=None):
                     ax.legend()
                     save(pdf, fig, "B512 measured rollout components (contact inside physics)")
 
+        if not history:
+            bench = [row for p in sorted((out / "server_preflight").glob("*_B*.csv")) for row in read_csv(p)]
+            if bench:
+                fig, axes = plt.subplots(1, 2, layout="constrained")
+                labels = [f'{r["group"]} B{r["batch"]}' for r in bench]
+                axes[0].barh(labels, [float(r["valid_tps"]) for r in bench])
+                axes[1].barh(labels, [float(r["peak_vram_mib"]) / 1024 for r in bench])
+                axes[0].set(xlabel="Valid transitions / second")
+                axes[1].set(xlabel="Peak device memory (GiB)")
+                save(pdf, fig, "Independent-process RTX 4090 preflight")
+
         curves = sorted(((history or out) / "training").glob("*/metrics.csv"))
         if curves:
             fig, axes = plt.subplots(1, 2, layout="constrained")
             for path in curves:
                 rows = read_csv(path)
                 steps = [int(r["valid_transitions"]) for r in rows]
-                axes[0].plot(steps, [float(r["mean_reward"]) for r in rows], label=path.parent.name)
+                axes[0].plot(steps, [float(r["mean_reward"]) if r["mean_reward"] else np.nan for r in rows], label=path.parent.name)
                 axes[1].plot(steps, [float(r.get("pi_gradnorm") or 0) for r in rows], label=path.parent.name)
             axes[0].set(xlabel="Valid transitions", ylabel="Mean per-step reward")
             axes[1].set(xlabel="Valid transitions", ylabel="Actor gradient L2", yscale="symlog")

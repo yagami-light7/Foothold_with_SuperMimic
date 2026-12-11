@@ -38,7 +38,9 @@ dest=/workspace/ljy/results/m8_3_2
 runtime=/workspace/ljy/runtime
 inputs="$dest/inputs"
 python=/opt/isaaclab-venv/bin/python
-cpus="${M832_CPUSET:-$([[ "$gpu" == 6 ]] && echo 64-71 || echo 0-7)}"
+default_cpus=0-7
+if [[ "$gpu" == 6 ]]; then default_cpus=64-71; fi
+cpus="${M832_CPUSET:-$default_cpus}"
 vars=("CUDA_VISIBLE_DEVICES=$uuid" "M832_COMMIT=$commit" "M832_GPU=$gpu" "M832_CPUSET=$cpus" "PYTHONPATH=$repo/online_generator:$repo:$runtime/MySupermimic"
       "M77_M76_OUTPUT=$runtime/m7_6" "M77_TASK_CONTRACT=$runtime/roban_task_contract.pt"
       "SUPERMIMIC_ROBOT=roban" "ROBAN_REFERENCE_REVISION=F" "PYTHONDONTWRITEBYTECODE=1"
