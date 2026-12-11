@@ -169,7 +169,7 @@ def critic_gate(critic, fixture, device):
 def csv_extend(path, rows):
     if rows:
         def key(row):
-            return tuple(str(row[k]) for k in ("group", "iteration", "target", "scenario", "horizon") if k in row)
+            return tuple(str(row[k]) for k in ("group", "phase", "iteration", "target", "scenario", "horizon", "subset") if k in row)
 
         existing = read_csv(path)
         merged = {key(row): row for row in existing}

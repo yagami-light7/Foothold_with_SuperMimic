@@ -1,0 +1,9 @@
+{
+  "strict_finite": true,
+  "imag_noise": 0.2,
+  "lr_weight": 0.1,
+  "adaptation_transitions": 192000,
+  "joint_transitions": 1920000,
+  "branch_transitions": 192000,
+  "training": {"wm_window": 8}
+}

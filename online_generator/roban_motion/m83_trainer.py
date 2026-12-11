@@ -236,11 +236,13 @@ class M83Learner:
         actions, lasts, older_actions, targets = [], [], [], []
         # 接触概率序列（0 时刻取当前已知真实接触，1..H 时刻严格使用 WM 预测接触概率，绝不读取真实未来接触！）
         c_probs = [start["contact_t"]]
-        unsp_shares = []
+        unsp_shares, scores = [], []
 
         t_q_total = 0.0
         for step_k in range(self.horizon):
-            action = self.pi(obs, goal)
+            action, score = self.imagine_action(obs, goal)
+            if score is not None:
+                scores.append(score)
             target = self.task.executed_target(action, start["startup_q"], ep)
             a_exec = self.task.effective_action(target)
 
@@ -306,10 +308,9 @@ class M83Learner:
         terminal = torch.where(torch.stack(fs[1:]) >= end, 1.0, soft)
 
         # 构造全部 H+1 步的 Critic 特征与价值（保留 Value-to-State 梯度链路，Critic 参数保持冻结！）
-        feat_all_grad = torch.cat((
-            self.task.critic_features(state_all, flat(fs), xi.repeat(self.horizon + 1, 1), command=ticket.repeat(self.horizon + 1), ep_step=flat(eps)),
-            flat(goals),
-        ), dim=-1).view(self.horizon + 1, B, -1)
+        feat_all_grad = self.critic_inputs(state_all, flat(fs), xi.repeat(self.horizon + 1, 1),
+                                          ticket.repeat(self.horizon + 1), flat(eps), flat(goals),
+                                          terr_start).view(self.horizon + 1, B, -1)
         values_all = self.critic(feat_all_grad)  # [H+1, B]
 
         cut_events = None
@@ -322,15 +323,23 @@ class M83Learner:
             )
             mean_unsp = u_seq[1:].mean()
 
-        immediate, bootstrap, diag = compute_cut_actor_return(
-            reward, terminal, values_all, cut_events, gamma=self.gamma, value_upper=self.value_upper
-        )
-        actor_loss = -(immediate + self.beta * bootstrap).mean()
+        actor_loss, immediate, bootstrap, diag = self.actor_objective(reward, terminal, values_all, cut_events, scores)
         diag["mean_unsupported_share"] = mean_unsp
         if probes is not None:
             probes.update(immediate=immediate, bootstrap=bootstrap, rewards=reward, actions=actions,
                           event_scores=event_scores if self.gradient_cut else None)
         return actor_loss, feat_all_grad.detach(), reward.detach(), terminal.detach(), diag
+
+    def imagine_action(self, obs, goal):
+        return self.pi(obs, goal), None
+
+    def critic_inputs(self, state, f, xi, ticket, ep, goal, terrain):
+        return torch.cat((self.task.critic_features(state, f, xi, command=ticket, ep_step=ep), goal), dim=-1)
+
+    def actor_objective(self, reward, terminal, values, events, scores):
+        immediate, bootstrap, diag = compute_cut_actor_return(
+            reward, terminal, values, events, gamma=self.gamma, value_upper=self.value_upper)
+        return -(immediate + self.beta * bootstrap).mean(), immediate, bootstrap, diag
 
     @torch.no_grad()
     def critic_targets(self, features: torch.Tensor, reward: torch.Tensor, done: torch.Tensor) -> torch.Tensor:
@@ -352,8 +361,11 @@ class M83Learner:
         # ---- 1) WM Update ----
         wm_losses, wm_s_losses, wm_c_losses = [], [], []
         wm_fwd_s = wm_bwd_s = 0.0
+        replay_counts = torch.zeros(4, dtype=torch.long, device=self.device)
         for _ in range(int(self.tcfg["wm_batches"])):
             win = replay.sample_windows(int(self.tcfg["wm_batch"]), self.wm_window)
+            if self.cfg.get("mixed_curriculum", False):
+                replay_counts.scatter_add_(0, win["task_category"].flatten(), win["mask"].long().flatten())
             if measure_split:
                 torch.cuda.synchronize(self.device)
                 t0 = perf_counter()
@@ -364,7 +376,7 @@ class M83Learner:
                 t1 = perf_counter()
             self.opt_wm.zero_grad(set_to_none=True)
             loss_w.backward()
-            torch.nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0, error_if_nonfinite=self.cfg.get("strict_finite", False))
             self.opt_wm.step()
             if measure_split:
                 torch.cuda.synchronize(self.device)
@@ -400,7 +412,7 @@ class M83Learner:
                         t1 = perf_counter()
                     self.opt_pi.zero_grad(set_to_none=True)
                     loss_pi.backward()
-                    gn = torch.nn.utils.clip_grad_norm_(self.pi.parameters(), 1.0)
+                    gn = torch.nn.utils.clip_grad_norm_(self.pi.parameters(), 1.0, error_if_nonfinite=self.cfg.get("strict_finite", False))
                     torch.nn.utils.clip_grad_value_(self.pi.parameters(), 0.1)
                     self.opt_pi.step()
                     if before_params is not None:
@@ -430,7 +442,7 @@ class M83Learner:
                 v_loss = (self.critic(x_flat[idx]) - y_flat[idx]).square().mean()
                 self.opt_critic.zero_grad(set_to_none=True)
                 v_loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0, error_if_nonfinite=self.cfg.get("strict_finite", False))
                 self.opt_critic.step()
                 v_losses.append(float(v_loss.detach()))
         if measure_split:
@@ -459,6 +471,9 @@ class M83Learner:
             "actor_bwd_ms": actor_bwd_s * 1e3,
             "critic_ms": critic_s * 1e3,
             "terrain_query_ms": timing.get("terrain_query_s", 0.0) * 1e3,
+            **{k: float(diag[k].detach()) for k in ("first_event_ratio", "pathwise_loss", "score_loss", "score_ms") if k in diag},
+            **({f"cut_at_{k}": int((diag["event_steps"] == k).sum()) for k in range(self.horizon)} if "event_steps" in diag else {}),
+            **{f"wm_task_{k}": int(n) for k, n in enumerate(replay_counts.tolist()) if self.cfg.get("mixed_curriculum", False)},
         }
 
 

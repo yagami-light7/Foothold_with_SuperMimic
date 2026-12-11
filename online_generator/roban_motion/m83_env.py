@@ -265,6 +265,7 @@ class CylinderReplayBuffer(ReplayBuffer):
             "episode": ((), torch.long),
             "terrain_version": ((), torch.long),
             "snap_row": ((), torch.long),
+            "task_category": ((), torch.long),
         }
         for k, (shape, dt) in extra.items():
             self.fields[k] = (shape, dt)
@@ -288,6 +289,7 @@ class CylinderReplayBuffer(ReplayBuffer):
         batch["terrain_version"] = self.data["terrain_version"][rows, envs]
         batch["snap_row"] = self.data["snap_row"][rows, envs]
         batch["env_id"] = envs[:, 0]
+        batch["task_category"] = self.data["task_category"][rows, envs]
         for name in ("s1", "a_exec", "xi"):
             val = batch[name]
             batch[name] = torch.where(valid[..., None], val, val[:, :1])
@@ -300,6 +302,7 @@ class CylinderReplayBuffer(ReplayBuffer):
         start["terrain_version"] = self.data["terrain_version"][row, env]
         start["snap_row"] = self.data["snap_row"][row, env]
         start["env_id"] = env
+        start["task_category"] = self.data["task_category"][row, env]
         return (start, history, (row, env, hrows)) if return_indices else (start, history)
 
 
@@ -331,6 +334,7 @@ class CylinderTrainingEnv:
         seed: int = 183,
         max_episode_steps: int = 400,
         bptt_protect_steps: int | None = None,
+        curriculum_type=UnifiedCylinderCurriculum,
     ):
         from argparse import Namespace
         from isaaclab.app import launch_simulation
@@ -386,7 +390,7 @@ class CylinderTrainingEnv:
         self.task = make_task(original_task, terrain=self.terrain_reward)
         # 复用 make_task 构造的分层 LayeredKinematics，消除 Sparse 足底 FK 的逐刚体循环开销
         self.terrain_reward.kin = self.task.kin
-        self.curriculum = UnifiedCylinderCurriculum(cfg, self.pmg.sampler)
+        self.curriculum = curriculum_type(cfg, self.pmg.sampler)
         self.termination = CylinderTermination(
             floor_force_thresh_n=float(cfg["contact_head"]["force_threshold_n"]),
         )
@@ -451,6 +455,7 @@ class CylinderTrainingEnv:
         self.valid_transitions = 0
         self.reason_counts = {r.name: 0 for r in TerminationReason}
         self.total_steps = 0
+        self.task_category = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
 
         self.reset_envs(g.envs)
 
@@ -519,6 +524,8 @@ class CylinderTrainingEnv:
             self.pmg.reset_envs(bad, [None]*len(bad), self.rng)
             if bool(((g.motion_failure[bad] != 0) | (g.ring.tail[bad]-g.ring.head[bad]<66)).any()):
                 raise RuntimeError("独立站姿复位仍无法建立合法参考窗")
+        if self.cfg.get("mixed_curriculum", False):
+            self.refresh_task_categories(ids_list)
         self.episodes[env_ids] += 1
         self.ep_step[env_ids] = 0
         self.provider.reset(env_ids, env_ids, torch.ones_like(env_ids, dtype=torch.bool))
@@ -549,6 +556,14 @@ class CylinderTrainingEnv:
         o0 = self.task.goals.obs(self.task, st, self.sim.a_prev, self.sim.xi, self.ep_step, ticket)
         self.history[env_ids] = o0[env_ids, None, :].expand(-1, self.hist_len, -1)
         self.last_contact[env_ids] = 1.0
+
+    def refresh_task_categories(self, env_ids):
+        ids = list(env_ids)
+        specs = [self.pmg.env_specs[i] for i in ids]
+        categories = [0 if s is None or s.stop_at_end else 1 if s.delta_z_range == (0., 0.) and not s.yaw_rate
+                      else 2 if max(map(abs, s.delta_z_range)) <= .02 and abs(s.yaw_rate) <= .08 else 3
+                      for s in specs]
+        self.task_category[ids] = torch.as_tensor(categories, device=self.device, dtype=torch.long)
 
     @torch.no_grad()
     def step(
@@ -583,6 +598,7 @@ class CylinderTrainingEnv:
         f_before = self.ep_step.clone()
         contact_before = self.last_contact.clone()
         ep_before = self.episodes.clone()
+        task_before = self.task_category.clone()
         tv_before = self.pmg.pool.terrain_version.clone()
 
         # 1) 发放当前票据并保存 Reference Snapshot 与不可变 Terrain Snapshot（行号与 Replay 严格对齐）
@@ -644,7 +660,11 @@ class CylinderTrainingEnv:
             ok_d = d_ids[g.motion_failure[d_ids] == 0]
             if len(ok_d):
                 d_specs = [self.curriculum.sample_spec(self.rng, num_steps=8) for _ in range(len(ok_d))]
-                self.pmg.replan_envs(ok_d, d_specs, self.rng)
+                chosen = [i for i, spec in enumerate(d_specs) if spec is not None]
+                if chosen:
+                    self.pmg.replan_envs(ok_d[chosen], [d_specs[i] for i in chosen], self.rng)
+                    if self.cfg.get("mixed_curriculum", False):
+                        self.refresh_task_categories(ok_d[chosen].tolist())
 
         ready = self.pmg.step(
             torch.ones(self.num_envs, device=self.device, dtype=torch.bool),
@@ -652,6 +672,7 @@ class CylinderTrainingEnv:
             auto_replenish_rng=self.rng if self.curriculum.stage and diagnostic is None else None,
             replenish_spec=self.curriculum.sample_spec,
             timing=timing,
+            on_replenished=self.refresh_task_categories if self.cfg.get("mixed_curriculum", False) else None,
         )
         measure("online_generator")
         ref_fault = (~ready) | (g.motion_failure != 0)
@@ -703,6 +724,7 @@ class CylinderTrainingEnv:
                 "episode": ep_before,
                 "terrain_version": tv_before,
                 "snap_row": torch.full((self.num_envs,), snap_row, device=self.device, dtype=torch.long),
+                "task_category": task_before,
             })
         measure("replay")
 
@@ -736,6 +758,8 @@ class CylinderTrainingEnv:
             "n_ref_fault": int(term_info["reference_fault"].sum()),
             "n_terrain_fault": int((term_info["reason"] == int(TerminationReason.TERRAIN_FAULT)).sum()),
             "n_time_limit": int(term_info["time_limit"].sum()),
+            **{f"task_valid_{k}": int(((task_before == k) & term_info["valid_transition"]).sum())
+               for k in range(4) if self.cfg.get("mixed_curriculum", False)},
             "top_force": sub_top,
             "side_force": sub_side,
             "floor_force": sub_floor,

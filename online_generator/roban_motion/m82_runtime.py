@@ -401,7 +401,10 @@ class ProceduralMotionGenerator:
 
     def _replenish_envs(self, env_ids_list: list[int], rng: np.random.Generator, sample_spec=None):
         """流式无扰动续采：直接在待提交队列末尾按精确尾步状态追加新足步段，不取消任何柱子。"""
+        updated = []
         for e in env_ids_list:
+            if self.env_specs[e] is not None and self.env_specs[e].stop_at_end:
+                continue
             tail_step = self.pending_steps[e][-1] if self.pending_steps[e] else (
                 self.history_steps[e][-1] if self.history_steps[e] else None
             )
@@ -414,7 +417,7 @@ class ProceduralMotionGenerator:
                 )
             else:
                 spec = sample_spec(rng, num_steps=8, current_z=tail.last_top_z)
-                if spec is None or (self.env_specs[e] is not None and self.env_specs[e].stop_at_end):
+                if spec is None:
                     continue
             seq, _ = self.sampler.sample_sequence(
                 spec, rng, tail_state=tail, start_tick=tail.prev_touchdown + 4, stats=self.sampling_stats
@@ -422,6 +425,8 @@ class ProceduralMotionGenerator:
             if seq:
                 self.pending_steps[e].extend(seq)
                 self.env_specs[e] = spec
+                updated.append(e)
+        return updated
 
     @torch.no_grad()
     def step(
@@ -432,6 +437,7 @@ class ProceduralMotionGenerator:
         auto_replenish_rng: np.random.Generator | None = None,
         replenish_spec=None,
         timing=None,
+        on_replenished=None,
     ) -> torch.Tensor:
         """推进 1 个 50 Hz 控制步：推进参考指针 → 更新柱子生命周期 → 补发未来足步 → 补窗。"""
         self._step_counter += 1
@@ -449,7 +455,9 @@ class ProceduralMotionGenerator:
             if need_more:
                 from time import perf_counter
                 started = perf_counter() if timing is not None else 0.
-                self._replenish_envs(need_more, auto_replenish_rng, replenish_spec)
+                updated = self._replenish_envs(need_more, auto_replenish_rng, replenish_spec)
+                if updated and on_replenished is not None:
+                    on_replenished(updated)
                 if timing is not None:
                     timing["goal_first_sampling"] = timing.get("goal_first_sampling", 0.) + perf_counter()-started
 

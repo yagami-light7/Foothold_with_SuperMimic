@@ -15,6 +15,12 @@ if [[ "${1:-}" == m831 ]]; then
   output="${M83_OUTPUT_DIR:-$root/outputs/m8_3_1}"
   entry=( -m roban_motion.m831_diagnostics )
 fi
+if [[ "${1:-}" == m832 ]]; then
+  shift
+  output="${M83_OUTPUT_DIR:-$root/outputs/m8_3_2}"
+  entry=( -m roban_motion.m832_training --inputs /m832_inputs )
+fi
+inputs="${M832_INPUT_DIR:-$root/outputs/m8_3_1}"
 mkdir -p "$output" "$cache/warp" "$cache/cuda" "$cache/triton" "$cache/inductor"
 
 project=/workspace/Foothold/Humanoid_Online_Motion_Generator
@@ -31,6 +37,7 @@ exec docker run --rm --network none --gpus "device=${M83_GPU:-0}" --shm-size=2g 
   --mount "type=bind,src=$root/outputs/m7_7,dst=/m77,readonly" \
   --mount "type=bind,src=$root/outputs/m8_3,dst=/m83_history,readonly" \
   --mount "type=bind,src=$output,dst=/m83_out" \
+  --mount "type=bind,src=$inputs,dst=/m832_inputs,readonly" \
   --mount "type=bind,src=$cache,dst=/cache" \
   --env "PYTHONPATH=$project:$mimic" \
   --env SUPERMIMIC_ROBOT=roban --env ROBAN_REFERENCE_REVISION=F \

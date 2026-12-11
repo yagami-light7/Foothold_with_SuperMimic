@@ -305,12 +305,14 @@ def calibrate_critics(out, env, features, history):
     flat_rows = data["snap_row"][idx][known]
     flat_envs = known.nonzero(as_tuple=True)[1]
     contacts = data["contact_t"][idx][known].bool()
+    sparse = st[0].new_zeros((len(flat_rows), 68))
     partial = narrow = torch.zeros_like(flat_rows, dtype=torch.bool)
     if len(flat_rows):
         scene = env.terrain_snapshots.terrain_at(flat_rows, flat_envs)
         measured = tuple(s[known] for s in st)
         foot_pos, foot_rot, _, _ = env.terrain_reward.foot_state(measured)
         geometry = scene.query_sparse_grid(measured[:2], (foot_pos, foot_rot), pose_source="actual")
+        sparse = (geometry.features / .30).clamp(-1., 1.)
         partial = (contacts & (geometry.unsupported_share > .20)).any(-1)
         narrow = (scene.source.active & (scene.source.radius < .145)).any(-1)
     side = (data["side_force"][idx][known] > 10).any(-1)
@@ -347,7 +349,7 @@ def calibrate_critics(out, env, features, history):
                              rmse=float(diff.square().mean().sqrt()) if len(p) else "",
                              signed_bias=float(diff.mean()) if len(p) else "", correlation=correlation))
     write_csv(dest / "real_return.csv", rows)
-    return dict(features=x[known].cpu(), returns=returns[known].cpu(), danger=danger[known].cpu(),
+    return dict(features=x[known].cpu(), sparse=sparse.cpu(), returns=returns[known].cpu(), danger=danger[known].cpu(),
                 close_to_fall=near_end[known].cpu())
 
 
