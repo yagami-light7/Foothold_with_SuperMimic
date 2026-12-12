@@ -96,3 +96,39 @@ def test_dirty_geometry_and_contact_lock():
     p.in_contact.zero_()
     b.sync_from_pool(p, origins)
     assert b.model.shape_transform[0, 0] == 1
+
+
+def test_graph_clock_and_recapture(monkeypatch):
+    from roban_motion.m832_contacts import SubstepGraph
+
+    solver = SimpleNamespace(_step=0, update_data_interval=1)
+
+    def advance(_):
+        solver._step += 8
+
+    def capture(run):
+        run()
+        return object()
+
+    manager = SimpleNamespace(_num_substeps=8, _solver_dt=.0025, _solver=solver,
+                              _state_force_callbacks=[], _needs_collision_pipeline=False,
+                              _run_solver_substeps=advance, _capture_graph=capture)
+    graph = SubstepGraph(manager, None)
+    addresses = [1]
+    graph.buffers = lambda: tuple(addresses)
+    monkeypatch.setattr(wp, "capture_launch", lambda _: None)
+    # 预热、首次捕获和后续重放都只计八个子步。
+    for step in range(1, 4):
+        graph(None)
+        assert solver._step == 8 * step and graph.launches == step - 1
+    addresses[0] = 2
+    graph(None)
+    assert graph.graph is None and solver._step == 32
+    graph(None)
+    assert graph.launches == 3 and solver._step == 40
+    solver.update_data_interval = 3
+    graph(None)
+    assert graph.launches == 3 and solver._step == 48
+    manager._num_substeps = 7
+    with pytest.raises(RuntimeError, match="时钟"):
+        graph(None)

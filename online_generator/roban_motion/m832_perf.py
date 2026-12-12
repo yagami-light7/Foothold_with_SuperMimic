@@ -24,7 +24,7 @@ def record(args, name, row):
     path = args.output / f"{name}.csv"
     meta = dict(group=args.group, batch=args.batch, seed=args.seed, gpu=torch.cuda.get_device_name(),
                 cpus=" ".join(map(str, sorted(os.sched_getaffinity(0)))), flags=args.flags or "baseline")
-    entry = meta | row
+    entry = meta | row | {"commit": os.getenv("M832_COMMIT", "")}
     write_csv(path, read_csv(path) + [entry])
     print(name, entry, flush=True)
 
@@ -165,7 +165,8 @@ def sweep(args, learner):
                 torch.cuda.synchronize()
                 rows.append(1000 * (perf_counter() - t0))
             split = candidate.update(measure_split=True)
-            record(args, "updates", dict(warm_s=warm, mean_ms=np.mean(rows), p50_ms=np.median(rows),
+            record(args, "updates", dict(warmup=args.warmup, iters=args.iters, warm_s=warm,
+                   mean_ms=np.mean(rows), p50_ms=np.median(rows),
                    wm_ms=split["wm_fwd_ms"] + split["wm_bwd_ms"],
                    actor_ms=split["actor_fwd_ms"] + split["actor_bwd_ms"], critic_ms=split["critic_ms"],
                    new_graphs=graph_stats()["graphs"] - before["graphs"]))
@@ -244,7 +245,7 @@ def benchmark(args, learner):
             selected = [e for e in events if e.key.startswith(prefix)]
             times[key + "_calls"] = sum(e.count for e in selected)
             times[key + "_ms"] = sum(e.self_cpu_time_total for e in selected) / 1000
-    record(args, "phases", times)
+    record(args, "phases", dict(warmup=args.warmup, iters=args.iters, repeats=args.repeats, **times))
 
 
 @torch.no_grad()
@@ -256,8 +257,8 @@ def physics(args):
     env = learner.env
     manager, acc, bridge = env.sim.physics, env.accumulator, env.bridge
     try:
-        if acc is None or args.iters < 10:
-            raise ValueError("物理配对验证需要 contacts 和至少 10 步")
+        if acc is None or args.iters < 12:
+            raise ValueError("物理配对验证需要 contacts 和至少 12 步")
         wp = bridge.wp
         names = ("rigid_contact_count", "rigid_contact_shape0", "rigid_contact_shape1",
                  "rigid_contact_normal", "force")
@@ -272,6 +273,9 @@ def physics(args):
         acc.observe = audit
         error = 0.
         count = 0
+        graph = env.substep_graph
+        clock = wp.to_torch(bridge.solver.mjw_data.time)
+        clock_error = 0.
         for i in range(args.iters):
             if i == 3:
                 env.reset_envs(env.pmg.generator.envs[:2], specs=[HOLDOUT_SCENARIOS[0][1], None])
@@ -287,13 +291,36 @@ def physics(args):
                     return ready
 
                 env.pmg.step = fault
+            if i == 9:
+                # 在真实求解前置位，检查图外的原物理守卫是否隔离并清理故障环境。
+                epa_before = env.sim.epa_resets
+                env.sim._solver_overflow[2] |= env.sim._epa_overflow
+            if i == 10 and graph is not None:
+                # 更换一个由图写入的地址，要求先逐步执行，再重新捕获。
+                previous_launches = graph.launches
+                acc.status = wp.zeros_like(acc.status)
+                acc.checks = wp.to_torch(acc.status)
             t0 = manager._sim_time
+            solver_step = bridge.solver._step
+            t_device, episodes = clock.clone(), env.episodes.clone()
             info = env.step(learner.pi, action_noise=learner.tcfg["action_noise_explore"])
-            if abs(manager._sim_time - t0 - .02) > 1e-8:
+            if abs(manager._sim_time - t0 - .02) > 1e-8 or bridge.solver._step - solver_step != 8:
                 raise AssertionError("控制步物理时间偏移")
+            # 异步复位可能重置单个世界的设备时钟，核对本步未复位的世界。
+            elapsed = (clock - t_device)[env.episodes == episodes]
+            torch.testing.assert_close(elapsed, torch.full_like(elapsed, .02), atol=2e-6, rtol=0.)
+            clock_error = max(clock_error, float((elapsed - .02).abs().max()))
             if i == 8:
                 env.pmg.step = pmg_step
                 assert info["n_ref_fault"] and env.ep_step[1] == 0 and env.replay.data["ep_step"][env.replay.ptr-1, 1] == -1
+            if i == 9:
+                assert env.sim.epa_resets > epa_before and info["n_terrain_fault"]
+                assert env.ep_step[2] == 0 and env.replay.data["ep_step"][env.replay.ptr-1, 2] == -1
+                assert not (env.sim._solver_overflow[2] & env.sim._epa_overflow)
+            if i == 10 and graph is not None:
+                assert graph.graph is None and graph.launches == previous_launches
+            if i == 11 and graph is not None:
+                assert graph.launches == previous_launches + 1
             readings = [bridge.reduce_contacts(c) for c in buffers]
             forces = torch.stack([torch.stack([r[k] for k in ("top_force", "side_force", "floor_force")])
                                   for r in readings])
@@ -317,11 +344,13 @@ def physics(args):
             torch.testing.assert_close(scale[..., 1], ((pool.top_z - pool.bottom_z) * .5).float())
             radii = wp.to_torch(bridge.solver.mjw_model.geom_rbound).gather(1, bridge.cyl_mjw_geom)
             torch.testing.assert_close(radii, torch.hypot(scale[..., 0], scale[..., 1]))
-        launches = env.substep_graph.launches if env.substep_graph else 0
+        launches = graph.launches if graph else 0
         if "graph" in learner.perf and not launches:
             raise RuntimeError("未实际重放 Newton 图")
         record(args, "physics", dict(steps=args.iters, graph_launches=launches, positive_labels=count,
-               geometry_updates=bridge.geometry_updates, force_max=error, label_mismatch=0, slot_mismatch=0))
+               geometry_updates=bridge.geometry_updates, force_max=error, label_mismatch=0, slot_mismatch=0,
+               epa_resets=env.sim.epa_resets, recapture_checked=graph is not None,
+               device_clock_error_s=clock_error))
     finally:
         env.close()
 

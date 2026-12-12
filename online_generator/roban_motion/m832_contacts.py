@@ -126,7 +126,7 @@ class SubstepGraph:
         arrays = (backend.state_0.body_q, backend.state_1.body_q, backend.control.joint_f,
                   solver.model.shape_transform, solver.model.shape_scale,
                   model.geom_pos, model.geom_size, model.geom_rbound, data.qpos, data.qvel,
-                  data.nacon, data.contact.pos, data.efc.force, c.rigid_contact_count,
+                  data.qacc_warmstart, data.time, data.nacon, data.contact.pos, data.efc.force, c.rigid_contact_count,
                   c.rigid_contact_shape0, c.rigid_contact_shape1, c.rigid_contact_normal, c.force,
                   a.loads, a.slots, a.status)
         return tuple(x.ptr for x in arrays)
@@ -135,8 +135,10 @@ class SubstepGraph:
         m = self.manager
         if m._num_substeps != 8 or abs(m._solver_dt - .0025) > 1e-10:
             raise RuntimeError("Newton 子步时钟与捕获契约不一致")
-        # 回调和额外碰撞管线可能依赖动态主机状态，保持逐步执行。
-        if contacts is not None or m._state_force_callbacks or m._needs_collision_pipeline:
+        # 回调、额外碰撞管线及按步数间隔更新的求解器依赖动态主机状态。
+        solver = m._solver
+        if (contacts is not None or m._state_force_callbacks or m._needs_collision_pipeline
+                or solver.update_data_interval != 1):
             return self.run(contacts)
         addresses = self.buffers()
         if not self.warm or self.addresses != addresses:
@@ -145,9 +147,12 @@ class SubstepGraph:
             self.addresses = self.buffers()
             self.warm = True
             return
+        start_step = solver._step
         if self.graph is None:
             self.graph = m._capture_graph(lambda: self.run(contacts))
             if self.buffers() != addresses:
                 raise RuntimeError("捕获期间 Newton 缓冲地址改变")
         wp.capture_launch(self.graph)
+        # 首次捕获已执行 Python 自增，后续重放只执行设备核。两者都只能累计八次。
+        solver._step = start_step + m._num_substeps
         self.launches += 1
