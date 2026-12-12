@@ -36,6 +36,7 @@ def evaluate(path, seed, *, old=False, save_to=None):
         terrain.pop("prior")
     # 固定评估沿用 M832 正式发布时的逐子步接触读法，不依赖训练图捕获。
     cfg.update(perf=[], record_action=True)
+    cfg.pop("command_mix")  # 固定评估由显式指令驱动，不套用训练课程标签。
     cfg["training"]["buffer_steps"] = 16
     device = "cuda:0"
     _, pars, motion, task = _load_task_source(device)

@@ -1,0 +1,338 @@
+"""单机同步训练。Torchrun 在两张授权卡上启动同一个逻辑策略。"""
+
+import argparse
+import csv
+import os
+from pathlib import Path
+import tempfile
+from time import perf_counter, process_time
+
+# 必须先限制设备可见性，再让 Torch、Warp 及物理插件初始化。
+if __name__ == "__main__":
+    rank = int(os.getenv("LOCAL_RANK", "0"))
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"].split(",")[rank]
+    os.sched_setaffinity(0, range(rank*8, rank*8+8))
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from supermimic.integration.m60_training import save_checkpoint
+from .m771_perf import GpuMonitor
+from .m82_validation import write_csv
+from .m831_training import capture, restore
+from .m832_perf import graph_stats, physics
+from .m833_learner import FLAGS, PHASES, SPEC, setup
+from .m833_sync import rollout_steps
+
+
+COMMIT = os.environ["M832_COMMIT"]
+RANK = int(os.getenv("RANK", "0"))
+WORLD = int(os.getenv("WORLD_SIZE", "1"))
+BUDGET = SPEC["hours"] * 3600 - SPEC["reserve_seconds"]
+ENDS = np.cumsum(SPEC["stage_fractions"]) * BUDGET
+TIMERS = ("actor_inference", "terrain_update", "physics_including_contact", "reward", "snapshot",
+          "online_generator", "goal_first_sampling", "submission", "ensure", "refill", "replay", "reset")
+
+
+def barrier():
+    if WORLD > 1:
+        dist.barrier(device_ids=[0])
+
+
+def gather(row):
+    if WORLD == 1:
+        return [row]
+    local = torch.tensor(list(row.values()), dtype=torch.float64, device="cuda")
+    both = torch.empty(WORLD * len(row), dtype=local.dtype, device=local.device)
+    dist.all_gather_into_tensor(both, local)
+    return [dict(zip(row, vals, strict=True)) for vals in both.view(WORLD, -1).tolist()]
+
+
+@torch.no_grad()
+def verify(learner):
+    # 对三网及归一化缓冲逐值对照，独立随机流只影响本地采样。
+    for net in (learner.pi, learner.wm, learner.critic):
+        local = torch.cat([x.flatten().float() for x in net.state_dict().values()])
+        assert torch.isfinite(local).all()
+        if WORLD > 1:
+            other = local.clone()
+            dist.broadcast(other, 0)
+            torch.testing.assert_close(local, other, atol=0, rtol=0)
+
+
+def snapshot(learner, folder, iteration, wall, phase, slot):
+    env = learner.env
+    tag = dict(commit=COMMIT, world=WORLD, phase=phase, slot=slot, iteration=iteration)
+    payload = capture(learner, iteration, env.rng.bit_generator.state, wall)
+    save_checkpoint(folder/f"rank{RANK}_{slot}.pt", payload | tag | dict(rank=RANK))
+    barrier()
+    # 两个分片都原子落盘后才切换索引，任一进程被打断时上一对仍可用。
+    if RANK == 0:
+        save_checkpoint(folder/"last.pt", tag)
+    barrier()
+
+
+def resume(learner, folder):
+    tag = torch.load(folder/"last.pt", map_location="cpu", weights_only=True)
+    if tag["commit"] != COMMIT or tag["world"] != WORLD:
+        raise RuntimeError("恢复要求相同训练版本及卡数")
+    path = folder/f"rank{RANK}_{tag['slot']}.pt"
+    saved = torch.load(path, mmap=True, map_location="cpu", weights_only=False)
+    if (any(saved[k] != v for k, v in tag.items()) or saved["rank"] != RANK
+            or saved["cfg"]["prior"] != SPEC["prior"] or saved["cfg"]["seed"] != SPEC["seed"]+RANK):
+        raise RuntimeError("训练分片与恢复索引不一致")
+    env = learner.env
+    env.curriculum.stage = min(4, tag["phase"] + 1)
+    env.curriculum.actual_counts.clear()
+    restore(learner, saved, 4)
+    env.pmg._step_counter = env.total_steps
+    verify(learner)
+    return saved["iter"], saved["wall_s"], tag["phase"], tag["slot"]
+
+
+def collect(learner, n, timing=None):
+    env = learner.env
+    return [env.step(learner.pi, action_noise=learner.tcfg["action_noise_explore"], timing=timing) for _ in range(n)]
+
+
+def update(learner, train_actor, profile):
+    learner.reduce.profile = profile
+    learner.reduce.events.clear()
+    learner.gradients.clear()
+    learner.sources.zero_()
+    result = learner.update(actor=train_actor, measure_split=profile)
+    comm = sum(a.elapsed_time(b) for a, b in learner.reduce.events)
+    assert len(learner.gradients[learner.wm]) == 4 and len(learner.gradients[learner.critic]) == 16
+    assert len(learner.gradients.get(learner.pi, [])) == int(train_actor)
+    return dict(wm_loss=result["wm_loss"], contact_bce=result["wm_contact_loss"],
+                pi_loss=result["pi_loss"], critic_loss=result["v_loss"], imagined_reward=result["imagined_reward"],
+                pi_gradnorm=result["pi_gradnorm"], wm_gradnorm=float(torch.stack(learner.gradients[learner.wm]).mean()),
+                critic_gradnorm=float(torch.stack(learner.gradients[learner.critic]).mean()),
+                wm_ms=result["wm_fwd_ms"] + result["wm_bwd_ms"],
+                actor_ms=result["actor_fwd_ms"] + result["actor_bwd_ms"], critic_ms=result["critic_ms"],
+                comm_ms=comm, **{f"wm_geo{k}": result[f"wm_task_{k}"] for k in range(4)},
+                **{f"wm_src{k}": v for k, v in enumerate(learner.sources.tolist())})
+
+
+def step(learner, i, phase, elapsed, profile, bench):
+    env = learner.env
+    started = perf_counter()
+    timers = {} if profile else None
+    steps = rollout_steps(i, env.num_envs)
+    # 短测在采集时强制小批异步复位，另有独立故障注入检查。
+    if bench and i == 12:
+        env.reset_envs(env.pmg.generator.envs[:4])
+    data = collect(learner, steps, timers)
+    rollout = 1000 * (perf_counter()-started)
+    learner.set_lr(int(elapsed))
+    metrics = update(learner, phase > 0, profile)
+    if not all(np.isfinite(v) for v in metrics.values()):
+        raise FloatingPointError("训练指标非有限")
+    raw = sum((d["source_valid"] for d in data), torch.zeros(5, dtype=torch.long, device=env.device))
+    counts = {k: sum(d[k] for d in data) for k in
+              ("n_valid", "n_fall", "n_ref_fault", "n_terrain_fault", "episodes", "episode_steps")}
+    if counts["n_ref_fault"] + counts["n_terrain_fault"] > max(8, steps*env.num_envs//10):
+        raise RuntimeError("真实采集出现大量参考或物理故障")
+    row = dict(valid=env.valid_transitions, rollout_ms=rollout,
+               reward_sum=sum(d["mean_reward"]*d["n_valid"] for d in data), **counts, **metrics,
+               **{f"real_geo{k}": sum(d[f"task_valid_{k}"] for d in data) for k in range(4)},
+               **{f"real_src{k}": v for k, v in enumerate(raw.tolist())},
+               **{f"cmd{k}": env.curriculum.actual_counts[k] for k in range(5)},
+               **{k+"_ms": (timers or {}).get(k, 0.)*1000 for k in TIMERS})
+    assert sum(row[f"real_src{k}"] for k in range(5)) == row["n_valid"]
+    assert sum(row[f"wm_src{k}"] for k in range(5)) == sum(row[f"wm_geo{k}"] for k in range(4))
+    return row
+
+
+def trial(learner, args, monitor):
+    env = learner.env
+    folder = args.output/"dual_gpu_preflight"
+    initial = [p.detach().clone() for p in learner.pi.parameters()]
+    learner.audit = True
+    update(learner, False, False)
+    for p, before in zip(learner.pi.parameters(), initial, strict=True):
+        torch.testing.assert_close(p, before, rtol=0, atol=0)
+    del initial
+    update(learner, True, False)
+    learner.audit = False
+    verify(learner)
+    # 每卡一次真实文件往返，恢复后继续采样和训练，临时分片自动释放。
+    if WORLD == 2:
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            paths = [tmp, None]
+            dist.broadcast_object_list(paths, src=0)
+            snapshot(learner, Path(paths[0]), 2, 0., 1, 0)
+            resume(learner, Path(paths[0]))
+            barrier()
+    env.curriculum.stage = 4
+    update(learner, True, False)
+    start_graphs = graph_stats()
+    initial_memory = torch.cuda.memory_allocated()
+    before = env.valid_transitions
+    first_step = env.total_steps
+    first_reset = env.episodes.clone()
+    rows = []
+    monitor.start()
+    barrier()
+    start = perf_counter()
+    for i in range(1, 81):
+        rows.append(step(learner, i, 3, i, True, True))
+    barrier()
+    wall = perf_counter()-start
+    monitor.stop()
+    verify(learner)
+    stats = graph_stats()
+    delta = env.valid_transitions-before
+    cycles = env.total_steps//20 - first_step//20
+    resets = int((env.episodes-first_reset).sum())
+    assert cycles >= 2 and resets > 0 and env.substep_graph.launches > 0
+    gpu = monitor.summary()
+    sample = dict(seconds=wall, valid=delta, cycles=cycles, resets=resets,
+                  peak_mib=max(gpu["gpu_vram_peak_mib"], torch.cuda.max_memory_allocated()/2**20),
+                  gpu_pct=gpu["gpu_util_avg_pct"], growth_mib=(torch.cuda.memory_allocated()-initial_memory)/2**20,
+                  recompiles=stats["recompiles"]-start_graphs["recompiles"], graphs=stats["graphs"]-start_graphs["graphs"],
+                  **{k: np.mean([r[k] for r in rows]) for k in rows[0] if k.endswith("_ms")},
+                  **{k: sum(r[k] for r in rows) for k in ("n_ref_fault", "n_terrain_fault", "n_fall")})
+    samples = gather(sample)
+    if RANK == 0:
+        tps = sum(r["valid"] for r in samples)/max(r["seconds"] for r in samples)
+        meta = dict(commit=COMMIT, batch=args.batch, cards=WORLD, iterations=80, global_tps=tps)
+        write_csv(folder/f"{WORLD}x{args.batch}.csv", [dict(rank=k, **meta, **r) for k, r in enumerate(samples)])
+        print("预检完成", meta, "峰值 MiB", max(r["peak_mib"] for r in samples), flush=True)
+
+
+def train(learner, args, monitor):
+    out = args.output/"training"
+    pre = args.output/"dual_gpu_preflight"
+    with (pre/f"2x{args.batch}.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    if len(rows) != 2 or any(r["commit"] != COMMIT or float(r["peak_mib"]) >= 22500 for r in rows):
+        raise ValueError("需要当前版本的双卡预检及足够显存余量")
+    estimate = float(rows[0]["global_tps"])
+    env = learner.env
+    iteration = phase = slot = 0
+    elapsed = 0.
+    if args.resume:
+        iteration, elapsed, phase, slot = resume(learner, out)
+        if RANK == 0:
+            # 上次中断时 CSV 可能领先于已提交的双卡断点。仅回滚本次实验未提交的尾部。
+            path = out/"metrics.csv"
+            with path.open() as f:
+                valid_rows = [r for r in csv.DictReader(f) if int(r["iteration"]) <= iteration]
+            write_csv(path, valid_rows)
+            (out/"pause").unlink(missing_ok=True)
+    if RANK == 0:
+        print("训练版本", COMMIT, "预计有效转移", round(estimate*BUDGET), "各阶段",
+              np.rint(estimate*BUDGET*np.array(SPEC["stage_fractions"])).astype(int), flush=True)
+    monitor.start()
+    barrier()
+    origin = perf_counter()-elapsed
+    last_save = elapsed
+    last_wall = elapsed
+    last_cpu = process_time()
+    writer = None
+    while phase < len(PHASES):
+        iteration += 1
+        env.curriculum.stage = phase+1
+        profile = (iteration % 17 == 0 or iteration <= 3)
+        row = step(learner, iteration, phase, elapsed, profile, False)
+        row.update(gpu=monitor.utils[-1] if monitor.utils else -1,
+                   vram=monitor.mems[-1] if monitor.mems else torch.cuda.memory_reserved()/2**20,
+                   cpu_s=process_time()-last_cpu, wall=perf_counter()-origin,
+                   pause=int(RANK == 0 and (out/"pause").exists()))
+        both = gather(row)
+        # 所有进程读取相同的墙钟，避免分支或学习率不同步。
+        elapsed = max(r["wall"] for r in both)
+        total = int(sum(r["valid"] for r in both))
+        paused = bool(both[0]["pause"])
+        boundary = elapsed >= ENDS[phase]
+        save = boundary or paused or elapsed-last_save >= 600 or iteration == 20
+        if RANK == 0:
+            count_keys = ("n_", "episodes", "episode_steps", "cmd", "wm_src", "wm_geo", "real_src", "real_geo")
+            merged = {k: int(sum(r[k] for r in both)) for k in row if k.startswith(count_keys)}
+            n = merged["n_valid"]
+            record = dict(iteration=iteration, phase=PHASES[phase], wall_s=round(elapsed, 4), valid=total,
+                          iter_ms=round((elapsed-last_wall)*1000, 3), control_steps=env.total_steps,
+                          tps=round(n/(elapsed-last_wall), 2), profile=int(profile),
+                          reward=sum(r["reward_sum"] for r in both)/n if n else "",
+                          lr=learner.opt_wm.param_groups[0]["lr"], **merged)
+            for k in ("wm_loss", "contact_bce", "pi_loss", "critic_loss", "imagined_reward",
+                      "wm_gradnorm", "critic_gradnorm", "pi_gradnorm"):
+                record[k] = round(sum(r[k] for r in both)/WORLD, 7)
+            for rank, values in enumerate(both):
+                for k, v in values.items():
+                    if k in ("valid", "gpu", "vram", "rollout_ms", "cpu_s") or profile and k.endswith("_ms"):
+                        record[f"{k}_{rank}"] = round(v, 5)
+                    elif k.endswith("_ms"):
+                        record[f"{k}_{rank}"] = ""
+            if writer is None:
+                stream = (out/"metrics.csv").open("a" if args.resume else "x", newline="")
+                writer = csv.DictWriter(stream, fieldnames=record)
+                if not args.resume:
+                    writer.writeheader()
+            writer.writerow(record)
+            if iteration % 20 == 0 or save:
+                stream.flush()
+                print(f"{PHASES[phase]} J{iteration} 有效 {total} 用时 {elapsed:.1f}s "
+                      f"累计 {total/elapsed:.1f} TPS，WM {record['wm_loss']}，Actor {record['pi_loss']}", flush=True)
+        last_wall, last_cpu = elapsed, process_time()
+        if boundary:
+            verify(learner)
+            if RANK == 0:
+                weights = {k: getattr(learner, k).state_dict() for k in ("pi", "wm", "critic")}
+                save_checkpoint(out/f"{PHASES[phase]}.pt", weights | dict(cfg=learner.cfg, iter=iteration,
+                                commit=COMMIT, world=WORLD, valid_transitions=total, wall_s=elapsed))
+            phase += 1
+        if save:
+            slot = 1-slot
+            started = perf_counter()
+            snapshot(learner, out, iteration, elapsed, phase, slot)
+            if RANK == 0:
+                print(f"恢复点 J{iteration} 落盘 {perf_counter()-started:.2f}s", flush=True)
+            last_save = elapsed
+        if paused:
+            break
+    if RANK == 0 and writer is not None:
+        stream.close()
+        print("已暂停" if paused else "正式训练结束", iteration, total, elapsed, flush=True)
+
+
+def run(args):
+    if args.physics:
+        args.group, args.seed, args.flags, args.iters, args.batch = "A_dense", SPEC["seed"], FLAGS, 16, 32
+        root = args.output
+        args.output = root/"dual_gpu_preflight"
+        physics(args, lambda a, _: setup(root, a.batch, physics=True))
+        return
+    if WORLD != 2 and not args.bench:
+        raise ValueError("正式任务要求两卡")
+    if WORLD > 1:
+        dist.init_process_group("nccl", device_id=torch.device("cuda:0"))
+    monitor = GpuMonitor(interval_s=1., device_index=os.environ["CUDA_VISIBLE_DEVICES"])
+    learner = setup(args.output, args.batch, RANK)
+    try:
+        learner.tcfg["lr_decay_iters"] = BUDGET
+        verify(learner)
+        if not args.resume:
+            collect(learner, learner.tcfg["warmup_steps"])
+        print(f"rank {RANK} B{args.batch} 已完成初始加载，准备更新", flush=True)
+        if args.bench:
+            trial(learner, args, monitor)
+        else:
+            train(learner, args, monitor)
+    finally:
+        monitor.stop()
+        learner.env.close()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--batch", type=int, choices=(512, 1024), default=512)
+    parser.add_argument("--physics", action="store_true")
+    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    run(parser.parse_args())
