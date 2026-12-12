@@ -70,20 +70,28 @@ class ContactAccumulator:
         self.slots = wp.zeros((8, n * k), dtype=int, device=device)
         self.status = wp.zeros(2, dtype=int, device=device)
         self.capacity = contacts.rigid_contact_shape0.shape[0]
-        if (self.capacity <= 0 or contacts.rigid_contact_count.shape != (1,) or contacts.force is None
-                or any(x.shape[0] != self.capacity for x in
-                       (contacts.rigid_contact_shape1, contacts.rigid_contact_normal, contacts.force))):
-            raise RuntimeError("Newton 接触缓冲布局不兼容")
+        self.check_layout()
         self.sub_forces = wp.to_torch(self.loads).view(8, 3, n, 2)
         self.sub_slots = wp.to_torch(self.slots).view(8, n, k)
         self.checks = wp.to_torch(self.status)
 
+    def check_layout(self):
+        contacts = self.contacts
+        if (self.capacity <= 0 or contacts.rigid_contact_count.shape != (1,) or contacts.force is None
+                or any(x.shape[0] != self.capacity for x in
+                       (contacts.rigid_contact_shape0, contacts.rigid_contact_shape1,
+                        contacts.rigid_contact_normal, contacts.force))):
+            raise RuntimeError("Newton 接触缓冲布局不兼容")
+
     def clear(self):
+        self.check_layout()
         self.loads.zero_()
         self.slots.zero_()
         self.status.zero_()
 
     def observe(self, state, step):
+        if not 0 <= step < 8:
+            raise RuntimeError("Newton 子步编号越界")
         c, bridge = self.contacts, self.bridge
         bridge.solver.update_contacts(c, state)
         wp.launch(_reduce, dim=self.capacity, device=str(bridge.device),

@@ -49,6 +49,11 @@ def test_contact_masks_and_substeps():
     acc.clear()
     with pytest.raises(RuntimeError, match="子步"):
         acc.result()
+    with pytest.raises(RuntimeError, match="子步"):
+        acc.observe(None, 8)
+    c.rigid_contact_shape0 = array([0])
+    with pytest.raises(RuntimeError, match="布局"):
+        acc.clear()
 
 
 def test_dirty_geometry_and_contact_lock():

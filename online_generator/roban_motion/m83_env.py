@@ -495,6 +495,8 @@ class CylinderTrainingEnv:
             real = torch.zeros_like(force[0], dtype=torch.bool)
             slots = torch.zeros_like(self.pmg.pool.active)
         else:
+            if acc.contacts is not self._gc.contacts or acc.bridge.solver is not manager._solver:
+                raise RuntimeError("Newton 求解器或接触对象已更换，需要重新初始化环境")
             acc.clear()
         substeps = 0
 

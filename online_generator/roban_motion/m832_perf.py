@@ -36,14 +36,8 @@ def gradients(loss, model):
 
 def snapshot(learner, win, starts):
     env = learner.env
-    start, history, ticket = starts
+    start, _, ticket = starts
     terrain = env.terrain_snapshots.terrain_at(start["snap_row"], start["env_id"])
-    state = unflatten_state(start["s"])
-    fk, sparse, _, _ = learner.geometry(state, terrain)
-    if "reuse" not in learner.perf:
-        fp, fr, *_ = env.terrain_reward.foot_state(state)
-        sparse = terrain.query_sparse_grid(state[:2], (fp, fr), pose_source="predicted").features
-        fk = learner.task.kin.forward(*state)
     steps = []
     loss, ls, lc = learner.world_loss(win, env.terrain_snapshots, probes=steps)
     # 分开量纲不同的位姿和速度，并对照真正的局部状态增量。
@@ -52,7 +46,7 @@ def snapshot(learner, win, starts):
     for st, _ in steps:
         deltas.append(learner.wm.targets(previous, st))
         previous = st
-    result = dict(fk=torch.cat([v.flatten() for v in fk]), sparse=sparse, wm=torch.stack((loss.detach(), ls, lc)),
+    result = dict(wm=torch.stack((loss.detach(), ls, lc)),
                   delta=torch.stack(deltas),
                   pose=torch.cat([st[i].flatten() for st, _ in steps for i in (0, 1, 4)]),
                   speed=torch.cat([st[i].flatten() for st, _ in steps for i in (2, 3, 5)]),
@@ -64,6 +58,17 @@ def snapshot(learner, win, starts):
     try:
         rng = torch.cuda.get_rng_state()
         loss, feat, rew, terminal, diag = learner.imagined_rollout(*starts, end, probes=probes)
+        # s0 是无梯度 Replay 切片。用首次预测的 s1 检查实际启用的可微几何路径。
+        state = probes["states"][0][1]
+        if "reuse" in learner.perf:
+            query = learner.compiled_geometry if learner.wm_type == "sparse" and hasattr(
+                learner, "compiled_geometry") else learner.geometry
+            fk, sparse, _, _ = query(state, terrain)
+        else:
+            fp, fr, *_ = env.terrain_reward.foot_state(state)
+            sparse = terrain.query_sparse_grid(state[:2], (fp, fr), pose_source="predicted").features
+            fk = learner.task.kin.forward(*state)
+        result.update(fk=torch.cat([v.detach().flatten() for v in fk]), sparse=sparse.detach())
         result.update(actor=loss.detach(), score=diag["score_loss"].detach(), reward=rew, terminal=terminal,
                       bootstrap=probes["bootstrap"].detach(), features=feat[..., :970], terrain=feat[..., 970:], contact=probes["contacts"],
                       hard=terminal == 1, boundary=diag["event_steps"], actor_grad=gradients(loss, learner.pi))
@@ -75,6 +80,10 @@ def snapshot(learner, win, starts):
     finally:
         learner.wm.requires_grad_(True)
         learner.critic.requires_grad_(True)
+    # 另算 Critic 自身梯度，保持 Actor 目标中的 Critic 冻结语义。
+    targets = learner.critic_targets(feat, rew, terminal)
+    v_loss = (learner.critic(feat[:-1]) - targets).square().mean()
+    result["critic_grad"] = gradients(v_loss, learner.critic)
     return result
 
 
@@ -194,14 +203,16 @@ def benchmark(args, learner):
         begin = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         samples = []
-        for _ in range(args.iters):
-            start = perf_counter()
-            metrics = iteration()
-            torch.cuda.synchronize()
-            samples.append((perf_counter() - start) * 1000)
-            if not all(np.isfinite(metrics[key]) for key in ("wm_loss", "pi_loss", "v_loss", "pi_gradnorm")):
-                raise RuntimeError("检测到非有限训练指标")
-        monitor.stop()
+        try:
+            for _ in range(args.iters):
+                start = perf_counter()
+                metrics = iteration()
+                torch.cuda.synchronize()
+                samples.append((perf_counter() - start) * 1000)
+                if not all(np.isfinite(metrics[key]) for key in ("wm_loss", "pi_loss", "v_loss", "pi_gradnorm")):
+                    raise RuntimeError("检测到非有限训练指标")
+        finally:
+            monitor.stop()
         tx = env.valid_transitions - valid
         p50, p95, p99 = np.percentile(samples, (50, 95, 99))
         record(args, "benchmark", dict(rep=rep + 1, iters=args.iters, warmup=args.warmup, warm_s=warm_s,
