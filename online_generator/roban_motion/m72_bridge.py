@@ -67,7 +67,10 @@ class TerrainReward:
         return self.foot_gaps(sole,rotation).amin(-1)
 
     def foot_state(self, state):
-        p,r,v,w = self.kin.forward(*state)
+        return self.foot_state_from_fk(self.kin.forward(*state))
+
+    def foot_state_from_fk(self, result):
+        p, r, v, w = result
         return (p[:,self.feet]+(r[:,self.feet]@self.fk.sole_offset.float()[...,None]).squeeze(-1),
                 r[:,self.feet], v[:,self.feet], w[:,self.feet])
 

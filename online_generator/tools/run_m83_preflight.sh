@@ -20,6 +20,11 @@ if [[ "${1:-}" == m832 ]]; then
   output="${M83_OUTPUT_DIR:-$root/outputs/m8_3_2}"
   entry=( -m roban_motion.m832_training --inputs /m832_inputs )
 fi
+if [[ "${1:-}" == m832-perf ]]; then
+  shift
+  output="${M83_OUTPUT_DIR:-$root/outputs/m8_3_2_perf}"
+  entry=( -m roban_motion.m832_perf --inputs /m832_inputs )
+fi
 inputs="${M832_INPUT_DIR:-$root/outputs/m8_3_1}"
 mkdir -p "$output" "$cache/warp" "$cache/cuda" "$cache/triton" "$cache/inductor"
 
@@ -41,6 +46,7 @@ exec docker run --rm --network none --gpus "device=${M83_GPU:-0}" --shm-size=2g 
   --mount "type=bind,src=$cache,dst=/cache" \
   --env "PYTHONPATH=$project:$mimic" \
   --env SUPERMIMIC_ROBOT=roban --env ROBAN_REFERENCE_REVISION=F \
+  --env "M832_PERF=${M832_PERF:-}" --env TORCHINDUCTOR_COMPILE_THREADS=2 \
   --env M77_M76_OUTPUT=/m76 \
   --env M77_TASK_CONTRACT=/m77/deployment/roban_task_contract.pt \
   --env PYTHONDONTWRITEBYTECODE=1 \

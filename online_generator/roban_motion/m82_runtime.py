@@ -712,6 +712,9 @@ class NewtonCylinderBridge:
                 if sid in inv:
                     self.cyl_mjw_geom[w, k] = inv[sid]
 
+        self.dirty_check = False
+        self.last_geometry = None
+        self.geometry_updates = 0
         self.prev_pos = None
         self.teleport_violations = 0
         self.contacts_buf = model.contacts() if hasattr(model, "contacts") else None
@@ -723,7 +726,7 @@ class NewtonCylinderBridge:
 
         wp = self.wp
         valid_map = self.cyl_shape_idx >= 0
-        if not bool(valid_map.any()):
+        if not self.dirty_check and not bool(valid_map.any()):
             return
         cx = pool.center_x.float()
         cy = pool.center_y.float()
@@ -737,6 +740,14 @@ class NewtonCylinderBridge:
             cz = cz + env_origins[:, 2:3].float()
 
         pos = torch.stack((cx, cy, cz), dim=-1)
+        if self.dirty_check:
+            # 对比 Newton 实际写入的 FP32 几何，包含世界原点、停车高度及尺寸。
+            # 生命周期版本变化不一定改变几何，接触中被回退的位置必须在解锁后重试。
+            geometry = torch.cat((pos, rad[..., None], hh[..., None]), dim=-1)
+            if self.last_geometry is not None and torch.equal(geometry, self.last_geometry):
+                return
+            if not bool(valid_map.any()):
+                return
         if self.prev_pos is not None:
             moved = (pos - self.prev_pos).abs().amax(dim=-1) > 1e-4
             # 严禁将正在真实接触中的圆柱直接 Teleport
@@ -745,6 +756,10 @@ class NewtonCylinderBridge:
                 self.teleport_violations += int(viol.sum())
                 # 保护性回退被接触圆柱位姿，杜绝虚假接触冲量
                 pos = torch.where(viol[..., None], self.prev_pos, pos)
+                if self.dirty_check:
+                    geometry[..., :3].copy_(pos)
+                    if torch.equal(geometry, self.last_geometry):
+                        return
         self.prev_pos = pos.clone()
 
         xf = wp.to_torch(self.model.shape_transform)
@@ -767,6 +782,11 @@ class NewtonCylinderBridge:
             g_idx = self.cyl_mjw_geom[w_idx, k_idx]
             rbound[w_idx, g_idx] = torch.hypot(rad[w_idx, k_idx], hh[w_idx, k_idx])
 
+        if self.dirty_check:
+            geometry[..., :3].copy_(pos)
+            self.last_geometry = geometry
+        self.geometry_updates += 1
+
     @torch.no_grad()
     def read_contacts(self, state, contacts_obj=None) -> dict[str, torch.Tensor]:
         """纯 GPU 向量化读取当前物理 Substep 的真实接触：区分柱顶、柱侧与安全底面。"""
@@ -774,6 +794,11 @@ class NewtonCylinderBridge:
         c = self.contacts_buf if contacts_obj is None else contacts_obj
         self.solver.update_contacts(c, state)
 
+        return self.reduce_contacts(c)
+
+    def reduce_contacts(self, c):
+        """原始接触分类，亦用于审计同一物理子步导出的缓冲。"""
+        wp = self.wp
         n = int(wp.to_torch(c.rigid_contact_count).sum())
         top_force = torch.zeros((self.num_envs, 2), device=self.device, dtype=torch.float32)
         side_force = torch.zeros((self.num_envs, 2), device=self.device, dtype=torch.float32)

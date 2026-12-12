@@ -106,7 +106,7 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
     monitor = GpuMonitor(interval_s=.5, device_index=os.environ.get("CUDA_VISIBLE_DEVICES"))
     rows, performance = [], {}
     try:
-        resume = last if last.is_file() else shared
+        resume = None if benchmark else (last if last.is_file() else shared)
         if resume is not None:
             snap = torch.load(resume, map_location="cpu", weights_only=False, mmap=True)
             if (snap.get("milestone"), snap["cfg"]["wm_type"], snap["cfg"]["seed"]) != ("M8.3.2", cfg["wm_type"], args.seed):
@@ -117,10 +117,15 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
         else:
             for _ in range(cfg["training"]["warmup_steps"]):
                 env.step(actor, action_noise=cfg["training"]["action_noise_explore"])
+        if benchmark and cfg["perf"]:
+            # 编译和初次优化器分配的成本由独立脚本统计，不计入短预检稳态。
+            for _ in range(2):
+                learner.update()
         original = {k: v.detach().cpu().clone() for k, v in actor.state_dict().items()} if adapt else {}
         actor.requires_grad_(not adapt)
         adapt_updates = 2 if args.smoke else 300
         start_iter = iteration
+        tx_begin = env.valid_transitions
         begin = perf_counter()
         monitor.start()
         while not STOP and (iteration < adapt_updates if adapt else env.valid_transitions < target):
@@ -171,7 +176,7 @@ def save_period(args, group, phase, target, *, shared=None, benchmark=False):
                 "wm_fwd_ms", "wm_bwd_ms", "actor_fwd_ms", "actor_bwd_ms", "critic_ms", "terrain_query_ms", "score_ms")}
             write_csv(args.output / "server_preflight" / f"{group}_B{args.batch}.csv", [dict(
                 group=group, batch=args.batch, physical_gpu=os.getenv("M832_GPU", ""), cpu_set=os.getenv("M832_CPUSET", ""),
-                valid_tps=(tx - cfg["training"]["warmup_steps"] * args.batch) / elapsed,
+                valid_tps=(tx - tx_begin) / elapsed, perf=os.getenv("M832_PERF", ""),
                 peak_vram_mib=max(stats["gpu_vram_peak_mib"], torch.cuda.max_memory_allocated() / 2**20),
                 **summary, **{k + "_s": v for k, v in performance.items()})])
             return last
@@ -231,9 +236,18 @@ def paired_gradients(learner, output, phase):
             torch.cuda.set_rng_state(rng, learner.device)
             learner.gradient_cut = enabled
             loss, _, _, _, diag = learner.imagined_rollout(start, history, ticket, limit)
-            vector = torch.cat([g.flatten() for g in torch.autograd.grad(loss, actors, retain_graph=True)])
-            pw = torch.cat([g.flatten() for g in torch.autograd.grad(diag["pathwise_loss"], actors, retain_graph=True)])
-            lr = torch.cat([g.flatten() for g in torch.autograd.grad(learner.lr_weight * diag["score_loss"], actors)])
+            # 编译反传可复用已消费的缓冲。分项诊断重放同一随机流，各图只反传一次。
+            def vector_of(objective):
+                return torch.cat([g.flatten() for g in torch.autograd.grad(objective, actors)])
+
+            vector = vector_of(loss)
+
+            def component(key, weight=1.):
+                torch.cuda.set_rng_state(rng, learner.device)
+                return vector_of(weight * learner.imagined_rollout(start, history, ticket, limit)[-1][key])
+
+            pw = component("pathwise_loss")
+            lr = component("score_loss", learner.lr_weight)
             torch.testing.assert_close(vector, pw + lr, atol=1e-4, rtol=1e-4)
             if not bool(vector.isfinite().all()):
                 raise RuntimeError("分叉配对检查发现非有限 Actor 梯度")

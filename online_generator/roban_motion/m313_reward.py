@@ -182,9 +182,12 @@ def make_task(original, *, shared=True, layered=True, terrain=None):
             normal = terrain.sample(reference["stance_p"][:, 0, :, :2]).normal.to(angular)
             return replace(signals, omega_error=((angular-ref_w)*normal).sum(-1))
 
-        def reward(self, S, f, a, a_prev, terms=False, *, command=None, ep_step=None, a_prev2=None, pd_target=None):
+        def reward(self, S, f, a, a_prev, terms=False, *, command=None, ep_step=None, a_prev2=None, pd_target=None, fk_results=None):
             local = copy(self)
             local.kin = ActualFK(self.kin, shared=shared)
+            # 仅在本次调用中复用同一组状态的带梯度刚体结果，不跨批次持有计算图。
+            if fk_results is not None:
+                local.kin.state, local.kin.results = S, fk_results
             local.motion = MotionBridge(self.motion.original, local.kin)
             ref = command.sample(f[:, None], REWARD_FIELDS)
             local.reference_sample = ref

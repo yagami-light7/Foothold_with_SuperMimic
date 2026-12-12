@@ -1,5 +1,6 @@
 """M8.3.2 的公共 Critic、课程及训练目标。"""
 
+import os
 from pathlib import Path
 from time import perf_counter
 
@@ -8,6 +9,8 @@ import torch
 from supermimic.networks import Critic
 
 from .m3_11 import PROJECT
+from .m313_reference import ACTOR_FIELDS
+from .m771_perf_ops import _goal_from_ref_pure
 from .m83_env import UnifiedCylinderCurriculum
 from .m83_networks import DenseContactWorldModel, SparseContactWorldModel
 from .m83_trainer import M83Learner, load_json, load_m83_cfg, load_shared_actor_and_critic
@@ -16,6 +19,24 @@ from .m832_objective import event_return, gaussian_action, score_loss
 
 GROUPS = ("A_dense", "B_sparse", "C_sparse_cut")
 CONFIG_SUFFIX = dict(zip(GROUPS, ("a_dense", "b_sparse", "c_sparse_cut"), strict=True))
+
+
+P0 = ("reuse", "ticket", "async", "wm", "bptt")
+
+
+def perf_flags(value):
+    flags = set(filter(None, value.split(",")))
+    if "p0" in flags:
+        flags.remove("p0")
+        flags.update(P0)
+    unknown = flags.difference(P0, ("fk", "contacts", "dirty", "graph"))
+    if "graph" in flags and "contacts" not in flags:
+        raise ValueError("Newton 图要求启用固定容量 contacts")
+    if "fk" in flags and "reuse" not in flags:
+        raise ValueError("编译共享 FK 需要启用 reuse")
+    if unknown:
+        raise ValueError(f"未知 M832_PERF 选项 {sorted(unknown)}")
+    return sorted(flags)
 
 
 def config(group):
@@ -27,6 +48,7 @@ def config(group):
     cfg["training"].update(revision.pop("training"))
     cfg.update(revision)
     cfg["mixed_curriculum"] = True
+    cfg["perf"] = perf_flags(os.getenv("M832_PERF", ""))
     cfg["gradient_cut_cfg"]["enabled"] = cfg["gradient_cut"]
     return cfg, terrain
 
@@ -107,6 +129,45 @@ class TgiLearner(M83Learner):
         self.sigma = float(cfg["imag_noise"])
         self.lr_weight = float(cfg["lr_weight"])
 
+        # 只编译形状固定的递推单元，保持随机数、Replay 和动态课程在图外。
+        if "wm" in self.perf:
+            self.compiled_world = torch.compile(self.world_frame, fullgraph=True, dynamic=False, mode="default")
+        if "bptt" in self.perf:
+            self.compiled_actor = torch.compile(self.actor_frame, fullgraph=True, dynamic=False, mode="default")
+        if "fk" in self.perf or "bptt" in self.perf:
+            self.compiled_geometry = torch.compile(self.geometry, fullgraph=True, dynamic=False, mode="default")
+
+    def prepare_goals(self, ticket, f, ep, dtype):
+        """一次查询全部 H+1 帧。封顶后的实际前视时间与 F2Goals 一致。"""
+        from supermimic.motion import CONTROL_DT
+
+        torch._assert_async((f == ticket.start_frame + ep).all(), "F2 参考时钟不一致")
+        spec = self.task.goals.spec
+        ticks = f[:, None] + torch.arange(self.horizon + 1, device=f.device)
+        offsets = round(spec.dt / CONTROL_DT) * torch.arange(1, spec.frames + 1, device=f.device)
+        frames = torch.minimum(ticks[..., None] + offsets, ticket.limit[:, None, None])
+        lookahead = ((frames - ticks[..., None]).to(dtype) * CONTROL_DT)[..., None]
+        ref = ticket.sample(frames.flatten(1), ACTOR_FIELDS)
+        rows = [ref[key].to(dtype).unflatten(1, (self.horizon + 1, spec.frames)) for key in ACTOR_FIELDS]
+        return tuple(x.transpose(0, 1).contiguous() for x in (*rows, lookahead))
+
+    def prefetched_goal(self, state, rows, k):
+        return _goal_from_ref_pure(state, *(x[k] for x in rows))
+
+    def actor_frame(self, state, obs, goal, startup, ep, xi, features, noise, obs_noise):
+        # 两次噪声在图外按原顺序逐帧抽取，避免 Inductor 替换随机数生成器。
+        action, score = gaussian_action(self.pi(obs, goal), noise, self.sigma)
+        target = self.task.executed_target(action, startup, ep)
+        state, logits = self.wm.step_with_contact(state, self.task.effective_action(target), xi, features)
+        o = self.task.obs(state, action) + (2 * obs_noise - 1) * self.task.obs_noise
+        return state, logits, action, score, target, torch.cat((obs[:, 1:], o[:, None]), 1)
+
+    def geometry(self, state, terrain, ids=None):
+        fk = self.task.kin.forward(*state)
+        fp, fr, _, _ = self.env.terrain_reward.foot_state_from_fk(fk)
+        sparse = terrain.query_sparse_grid(state[:2], (fp, fr), ids, pose_source="predicted", surrogate_grad=True)
+        return fk, sparse.features, sparse.sole_grid.detach(), sparse.sole_valid
+
     def imagine_action(self, obs, goal):
         mean = self.pi(obs, goal)
         return gaussian_action(mean, torch.randn_like(mean), self.sigma)
@@ -120,8 +181,10 @@ class TgiLearner(M83Learner):
                                            surrogate_grad=predicted).features
         return torch.cat((features, (sparse / 0.30).clamp(-1., 1.)), dim=-1)
 
-    def critic_inputs(self, state, f, xi, ticket, ep, goal, terrain):
+    def critic_inputs(self, state, f, xi, ticket, ep, goal, terrain, sparse=None):
         features = super().critic_inputs(state, f, xi, ticket, ep, goal, terrain)
+        if sparse is not None:
+            return torch.cat((features, (sparse / 0.30).clamp(-1., 1.)), dim=-1)
         return self.terrain_critic(features, state, terrain, predicted=True)
 
     def actor_objective(self, reward, terminal, values, events, scores):

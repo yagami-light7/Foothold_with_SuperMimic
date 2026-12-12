@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 从长期 Git 工作区启动，使用容器内已有的 Newton 环境。
 set -euo pipefail
-mode="${1:?请选择 check、preflight、start、status、pause 或 eval}"
+mode="${1:?请选择 check、perf、preflight、start、status、pause 或 eval}"
 shift
 root="$(cd "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 host="${M832_SERVER_ROOT:-/home/lpz/ljy/workspace}"
@@ -41,7 +41,7 @@ python=/opt/isaaclab-venv/bin/python
 default_cpus=0-7
 if [[ "$gpu" == 6 ]]; then default_cpus=64-71; fi
 cpus="${M832_CPUSET:-$default_cpus}"
-vars=("CUDA_VISIBLE_DEVICES=$uuid" "M832_COMMIT=$commit" "M832_GPU=$gpu" "M832_CPUSET=$cpus" "PYTHONPATH=$repo/online_generator:$repo:$runtime/MySupermimic"
+vars=("CUDA_VISIBLE_DEVICES=$uuid" "M832_PERF=${M832_PERF:-}" "TORCHINDUCTOR_COMPILE_THREADS=2" "M832_COMMIT=$commit" "M832_GPU=$gpu" "M832_CPUSET=$cpus" "PYTHONPATH=$repo/online_generator:$repo:$runtime/MySupermimic"
       "M77_M76_OUTPUT=$runtime/m7_6" "M77_TASK_CONTRACT=$runtime/roban_task_contract.pt"
       "SUPERMIMIC_ROBOT=roban" "ROBAN_REFERENCE_REVISION=F" "PYTHONDONTWRITEBYTECODE=1"
       "OMP_NUM_THREADS=1" "MKL_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1" "MUJOCO_GL=egl"
@@ -52,6 +52,13 @@ for needed in "$out/inputs/wm_pretraining/wm_a_dense.pt" "$out/inputs/wm_pretrai
   [[ -r "$needed" ]] || { echo "缺少 $needed"; exit 2; }
 done
 batch="${M832_BATCH:-512}"
+if [[ "$mode" == perf ]]; then
+  if docker exec "$container" tmux has-session -t "$session" 2>/dev/null; then
+    echo "正式训练运行中，跳过性能测试"
+    exit 2
+  fi
+  exec "${run[@]}" -m roban_motion.m832_perf --inputs "$inputs" --output "${dest}_perf" --batch "$batch" "$@"
+fi
 [[ "$batch" == 512 || "$batch" == 256 ]] || { echo '正式批量支持 B512 或 B256'; exit 2; }
 case "$mode" in
   check)
@@ -84,7 +91,7 @@ PY
     for group in A_dense B_sparse C_sparse_cut; do
       test -s "$out/server_preflight/${group}_B$batch.csv" || { echo "请先完成 B$batch 三组短预检"; exit 2; }
     done
-    python3 - "$out/server_preflight" "$batch" "$gpu" "$cpus" <<'PY'
+    python3 - "$out/server_preflight" "$batch" "$gpu" "$cpus" "${M832_PERF:-}" <<'PY'
 import csv
 from pathlib import Path
 import sys
@@ -97,6 +104,8 @@ for group in ("A_dense", "B_sparse", "C_sparse_cut"):
         raise SystemExit(f"{group} 短预检余量不足，请核对 B256")
     if (row["physical_gpu"], row["cpu_set"]) != tuple(sys.argv[3:5]):
         raise SystemExit(f"{group} 短预检的物理卡或 CPU 绑定与当前配置不符")
+    if row.get("perf", "") != sys.argv[5]:
+        raise SystemExit(f"{group} 短预检的性能开关与当前配置不符")
 PY
     if docker exec "$container" tmux has-session -t "$session" 2>/dev/null; then
       echo "会话 $session 已存在"

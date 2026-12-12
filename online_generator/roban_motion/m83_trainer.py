@@ -124,6 +124,7 @@ class M83Learner:
         self.tcfg = cfg["training"]
         self.device = env.device
 
+        self.perf = frozenset(cfg.get("perf", ()))
         self.wm_type = cfg["wm_type"]
         self.gradient_cut = bool(cfg["gradient_cut"])
         self.cut_cfg = cfg["gradient_cut_cfg"]
@@ -170,21 +171,29 @@ class M83Learner:
         sp = terr_obj.query_sparse_grid((state[0], state[1]), (fp, fr), pose_source="predicted", surrogate_grad=surrogate_grad)
         return sp.features, sp
 
-    def world_loss(self, window: dict[str, torch.Tensor], terrain_snapshots: TerrainSnapshotPool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """计算 4 步多步动力学 + 接触双头损失（每步使用预测状态重查起点不可变历史快照）。"""
+    def world_frame(self, state, terrain, action, xi, target, contact, std):
+        """单帧纯张量计算。整段自回归保留同一条反向链。"""
+        features, _ = self.query_wm_terrain(state, terrain, surrogate_grad=True)
+        state, logits = self.wm.step_with_contact(state, action, normalize_xi(xi), features)
+        err = self.wm.state_error(state, unflatten_state(target)) / std
+        bce = F.binary_cross_entropy_with_logits(logits, contact, reduction="none")
+        return state, err.square().mean(dim=-1), bce.mean(dim=-1), logits
+
+    def world_loss(self, window, terrain_snapshots, *, probes=None):
+        """按配置展开 W 步，始终重查起点的不可变历史快照。"""
         s = unflatten_state(window["s"][:, 0])
         terr = terrain_snapshots.terrain_at(window["snap_row"][:, 0], window["env_id"])
         std = torch.maximum(self.wm.out_norm.std(), self.error_floor)
-
-        state_losses = []
-        contact_losses = []
+        state_losses, contact_losses = [], []
         for k in range(self.wm_window):
-            terr_in, _ = self.query_wm_terrain(s, terr, surrogate_grad=True)
-            s, c_logits = self.wm.step_with_contact(s, window["a_exec"][:, k], normalize_xi(window["xi"][:, k]), terr_in)
-            err = self.wm.state_error(s, unflatten_state(window["s1"][:, k])) / std
-            state_losses.append(err.square().mean(dim=-1))
-            c_bce = F.binary_cross_entropy_with_logits(c_logits, window["contact_t1"][:, k], reduction="none").mean(dim=-1)
-            contact_losses.append(c_bce)
+            # 首帧是无梯度的 Replay 切片，余下帧是稠密预测状态，分开避免形状和梯度守卫重编译。
+            frame = self.compiled_world if k and "wm" in self.perf else self.world_frame
+            s, ls, lc, logits = frame(s, terr, window["a_exec"][:, k], window["xi"][:, k],
+                                      window["s1"][:, k], window["contact_t1"][:, k], std)
+            state_losses.append(ls)
+            contact_losses.append(lc)
+            if probes is not None:
+                probes.append((tuple(x.detach() for x in s), logits.detach()))
 
         mask = window["mask"]  # [B, k]
         denom = mask.sum().clamp_min(1.0)
@@ -229,7 +238,14 @@ class M83Learner:
         with torch.no_grad():
             obs = self.task.goals.obs(self.task, unflatten_state(history["s"]), history["a_prev"], history["xi"], history["f"], ticket)
         obs = self.task.add_noise(obs)
-        goal = self.task.goals.goal(state, f, ep, ticket)
+        refs = self.prepare_goals(ticket, f, ep, obs.dtype) if "ticket" in self.perf else None
+
+        def goal_at(k):
+            if refs is not None:
+                return self.prefetched_goal(state, refs, k)
+            return self.task.goals.goal(state, f, ep, ticket)
+
+        goal = goal_at(0)
         previous, older = start["a_prev"], start["a_prev2"]
 
         states, goals, fs, eps = [state], [goal], [f], [ep]
@@ -238,19 +254,39 @@ class M83Learner:
         c_probs = [start["contact_t"]]
         unsp_shares, scores = [], []
 
+        reuse = "reuse" in self.perf
+        shared_sparse = reuse and self.wm_type == "sparse"
+        fk_rows, sparse_rows = [], []
         t_q_total = 0.0
+
+        def cache_geometry(k):
+            # s0 无需梯度，s1..H 共享同一计算图。只有事件判定读取分离后的足底网格。
+            query = self.compiled_geometry if k and hasattr(self, "compiled_geometry") else self.geometry
+            fk, features, sole, valid = query(state, terr_start)
+            if k:
+                fk_rows.append(fk)
+            sparse_rows.append(features)
+            if self.gradient_cut:
+                unsp_shares.append(compute_tgi_unsupported_share(
+                    sole, valid, height_diff_threshold_m=float(self.cut_cfg["height_diff_threshold_m"]),
+                    smoothing_scale_m=float(self.cut_cfg["smoothing_scale_m"])))
+            return features
+
         for step_k in range(self.horizon):
-            action, score = self.imagine_action(obs, goal)
-            if score is not None:
-                scores.append(score)
-            target = self.task.executed_target(action, start["startup_q"], ep)
-            a_exec = self.task.effective_action(target)
+            compiled = step_k > 0 and "bptt" in self.perf
+            if not compiled:
+                action, score = self.imagine_action(obs, goal)
+                target = self.task.executed_target(action, start["startup_q"], ep)
+                a_exec = self.task.effective_action(target)
 
             t_q0 = perf_counter() if timing_split is not None else 0.0
-            terr_in, sp_now = self.query_wm_terrain(state, terr_start, surrogate_grad=True, need_sole_diag=self.gradient_cut)
+            if shared_sparse:
+                terr_in = cache_geometry(step_k)
+            else:
+                terr_in, sp_now = self.query_wm_terrain(state, terr_start, surrogate_grad=True, need_sole_diag=self.gradient_cut)
             if timing_split is not None:
                 t_q_total += perf_counter() - t_q0
-            if step_k == 0 and self.gradient_cut:
+            if step_k == 0 and self.gradient_cut and not shared_sparse:
                 u0 = compute_tgi_unsupported_share(
                     sp_now.sole_grid.detach(), sp_now.sole_valid.detach(),
                     height_diff_threshold_m=float(self.cut_cfg["height_diff_threshold_m"]),
@@ -259,13 +295,19 @@ class M83Learner:
                 unsp_shares.append(u0)
 
             old_state = state
-            state, c_logits = self.wm.step_with_contact(state, a_exec, xi, terr_in)
+            if compiled:
+                state, c_logits, action, score, target, obs = self.compiled_actor(
+                    state, obs, goal, start["startup_q"], ep, xi, terr_in,
+                    torch.randn_like(previous), torch.rand((B, obs.shape[-1]), device=obs.device, dtype=obs.dtype))
+            else:
+                state, c_logits = self.wm.step_with_contact(state, a_exec, xi, terr_in)
+            if score is not None:
+                scores.append(score)
             if probes is not None:
                 probes["states"].append((old_state, state))
             c_probs.append(torch.sigmoid(c_logits).detach())
 
-            if self.gradient_cut:
-                # 在想象出的下一状态 s_{k+1} 上查询足底 Sole Grid 支撑不足比例（用于事件检测，不传额外梯度）
+            if self.gradient_cut and not shared_sparse:
                 with torch.no_grad():
                     fp_n, fr_n, _, _ = self.env.terrain_reward.foot_state(state)
                     sp_next = terr_start.query_sparse_grid((state[0], state[1]), (fp_n, fr_n), pose_source="predicted", surrogate_grad=False)
@@ -277,9 +319,10 @@ class M83Learner:
                     unsp_shares.append(unsp_next)
 
             f, ep = f + 1, ep + 1
-            o = self.task.add_noise(self.task.goals.obs(self.task, state, action, start["xi"], f, ticket))
-            obs = torch.cat((obs[:, 1:], o[:, None]), dim=1)
-            goal = self.task.goals.goal(state, f, ep, ticket)
+            if not compiled:
+                o = self.task.add_noise(self.task.goals.obs(self.task, state, action, start["xi"], f, ticket))
+                obs = torch.cat((obs[:, 1:], o[:, None]), dim=1)
+            goal = goal_at(step_k + 1)
             states.append(state)
             goals.append(goal)
             fs.append(f)
@@ -298,11 +341,23 @@ class M83Learner:
         post = tuple(val[B:] for val in state_all)
         post_f, post_ep = flat(fs[1:]), flat(eps[1:])
 
+        sparse, post_fk = None, None
+        if shared_sparse:
+            cache_geometry(self.horizon)
+            sparse = flat(sparse_rows)
+            post_fk = tuple(flat(rows) for rows in zip(*fk_rows, strict=True))
+        elif reuse:
+            # Dense WM 的格点不同，整批计算 Critic 的稀疏输入，只复用全身 FK。
+            ids = torch.arange(B, device=self.device).repeat(self.horizon + 1)
+            fk, sparse, _, _ = self.geometry(state_all, terr_start, ids)
+            post_fk = tuple(x[B:] for x in fk)
+
         with self.env.terrain_reward.bind_terrain(terr_start):
             reward = self.task.reward(
                 post, post_f, flat(actions), flat(lasts),
                 command=ticket.repeat(self.horizon), ep_step=post_ep,
                 a_prev2=flat(older_actions), pd_target=flat(targets),
+                **({"fk_results": post_fk} if reuse else {}),
             ).view(self.horizon, B)
         soft = self.task.soft_termination(post, post_f, ep_step=post_ep).view_as(reward)
         terminal = torch.where(torch.stack(fs[1:]) >= end, 1.0, soft)
@@ -310,7 +365,7 @@ class M83Learner:
         # 构造全部 H+1 步的 Critic 特征与价值（保留 Value-to-State 梯度链路，Critic 参数保持冻结！）
         feat_all_grad = self.critic_inputs(state_all, flat(fs), xi.repeat(self.horizon + 1, 1),
                                           ticket.repeat(self.horizon + 1), flat(eps), flat(goals),
-                                          terr_start).view(self.horizon + 1, B, -1)
+                                          terr_start, **({"sparse": sparse} if reuse else {})).view(self.horizon + 1, B, -1)
         values_all = self.critic(feat_all_grad)  # [H+1, B]
 
         cut_events = None
@@ -327,6 +382,7 @@ class M83Learner:
         diag["mean_unsupported_share"] = mean_unsp
         if probes is not None:
             probes.update(immediate=immediate, bootstrap=bootstrap, rewards=reward, actions=actions,
+                          cut_events=cut_events, contacts=torch.stack(c_probs),
                           event_scores=event_scores if self.gradient_cut else None)
         return actor_loss, feat_all_grad.detach(), reward.detach(), terminal.detach(), diag
 
@@ -352,11 +408,23 @@ class M83Learner:
             out.append(last)
         return torch.stack(out[::-1], dim=0)
 
+    def _clip(self, module):
+        strict = self.cfg.get("strict_finite", False)
+        deferred = strict and "async" in self.perf
+        norm = torch.nn.utils.clip_grad_norm_(module.parameters(), 1.0, error_if_nonfinite=strict and not deferred)
+        if deferred:
+            # 断言排在同一流的优化器写入之前，不吞掉非有限梯度。
+            torch._assert_async(torch.isfinite(norm), "梯度范数非有限")
+        return norm
+
     def update(self, *, actor: bool = True, measure_split: bool = False) -> dict[str, float]:
         """执行 1 轮联合更新（WM Update → Actor BPTT → Critic Update），可选细粒度前向/反向计时。"""
         replay = self.env.replay
         t_snaps = self.env.terrain_snapshots
         timing: dict[str, float] = {}
+
+        deferred = "async" in self.perf
+        value = torch.Tensor.detach if deferred else float
 
         # ---- 1) WM Update ----
         wm_losses, wm_s_losses, wm_c_losses = [], [], []
@@ -376,14 +444,14 @@ class M83Learner:
                 t1 = perf_counter()
             self.opt_wm.zero_grad(set_to_none=True)
             loss_w.backward()
-            torch.nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0, error_if_nonfinite=self.cfg.get("strict_finite", False))
+            self._clip(self.wm)
             self.opt_wm.step()
             if measure_split:
                 torch.cuda.synchronize(self.device)
                 wm_bwd_s += perf_counter() - t1
-            wm_losses.append(float(loss_w.detach()))
-            wm_s_losses.append(float(ls))
-            wm_c_losses.append(float(lc))
+            wm_losses.append(value(loss_w.detach()))
+            wm_s_losses.append(value(ls))
+            wm_c_losses.append(value(lc))
 
         # ---- 2) Actor BPTT ----
         start, history, ticket = self.sample_actor_starts(int(self.tcfg["pi_batch"]))
@@ -405,25 +473,25 @@ class M83Learner:
                 if measure_split:
                     torch.cuda.synchronize(self.device)
                     actor_fwd_s = perf_counter() - t0
-                pi_loss_val = float(loss_pi.detach())
+                pi_loss_val = value(loss_pi.detach())
                 if actor:
                     before_params = [p.detach().clone() for p in self.pi.parameters()] if measure_split else None
                     if measure_split:
                         t1 = perf_counter()
                     self.opt_pi.zero_grad(set_to_none=True)
                     loss_pi.backward()
-                    gn = torch.nn.utils.clip_grad_norm_(self.pi.parameters(), 1.0, error_if_nonfinite=self.cfg.get("strict_finite", False))
+                    gn = self._clip(self.pi)
                     torch.nn.utils.clip_grad_value_(self.pi.parameters(), 0.1)
                     self.opt_pi.step()
                     if before_params is not None:
-                        timing["actor_update_norm"] = float(torch.stack([
+                        timing["actor_update_norm"] = value(torch.stack([
                             (p.detach()-old).square().sum() for p,old in zip(self.pi.parameters(),before_params,strict=True)
                         ]).sum().sqrt())
                     if measure_split:
                         torch.cuda.synchronize(self.device)
                         actor_bwd_s = perf_counter() - t1
-                    pi_gn_val = float(gn.detach())
-                    grad_clipped = float(pi_gn_val > 1.0)
+                    pi_gn_val = value(gn.detach())
+                    grad_clipped = (pi_gn_val > 1.0).float() if deferred else float(pi_gn_val > 1.0)
         finally:
             self.wm.requires_grad_(True)
             self.critic.requires_grad_(True)
@@ -442,14 +510,41 @@ class M83Learner:
                 v_loss = (self.critic(x_flat[idx]) - y_flat[idx]).square().mean()
                 self.opt_critic.zero_grad(set_to_none=True)
                 v_loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0, error_if_nonfinite=self.cfg.get("strict_finite", False))
+                self._clip(self.critic)
                 self.opt_critic.step()
-                v_losses.append(float(v_loss.detach()))
+                v_losses.append(value(v_loss.detach()))
         if measure_split:
             torch.cuda.synchronize(self.device)
             critic_s = perf_counter() - tc0
         else:
             critic_s = 0.0
+
+        if deferred:
+            # 日志和计数只在一轮结束时统一回传。保留原先 Python 双精度均值。
+            avg = lambda xs: torch.stack(xs).double().mean()
+            stats = dict(wm_loss=avg(wm_losses), wm_state_loss=avg(wm_s_losses), wm_contact_loss=avg(wm_c_losses),
+                         v_loss=avg(v_losses), pi_loss=pi_loss_val, pi_gradnorm=pi_gn_val, grad_clipped=grad_clipped,
+                         k0_cut_ratio=(diag["effective_horizons"] == 0).float().mean())
+            for key in ("cut_trigger_rate", "mean_effective_horizon", "mean_unsupported_share", "mean_bootstrap_value",
+                        "first_event_ratio", "pathwise_loss", "score_loss", "score_ms"):
+                if key in diag:
+                    stats[key] = diag[key].detach()
+            if "actor_update_norm" in timing:
+                stats["actor_update_norm"] = timing["actor_update_norm"]
+            counts = {}
+            if "event_steps" in diag:
+                bins = torch.arange(self.horizon, device=self.device)
+                counts.update({f"cut_at_{k}": n for k, n in enumerate((diag["event_steps"][:, None] == bins).sum(0))})
+            if self.cfg.get("mixed_curriculum", False):
+                counts.update({f"wm_task_{k}": n for k, n in enumerate(replay_counts)})
+            packed = stats | counts
+            host = torch.stack([torch.as_tensor(v, device=self.device, dtype=torch.float64)
+                                for v in packed.values()]).tolist()
+            metrics = {k: int(v) if k in counts else v for k, v in zip(packed, host, strict=True)}
+            metrics.setdefault("actor_update_norm", "")
+            return metrics | dict(wm_fwd_ms=wm_fwd_s * 1e3, wm_bwd_ms=wm_bwd_s * 1e3,
+                                  actor_fwd_ms=actor_fwd_s * 1e3, actor_bwd_ms=actor_bwd_s * 1e3,
+                                  critic_ms=critic_s * 1e3, terrain_query_ms=timing.get("terrain_query_s", 0.) * 1e3)
 
         return {
             "wm_loss": float(np.mean(wm_losses)),

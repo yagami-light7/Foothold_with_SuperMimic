@@ -428,6 +428,16 @@ class CylinderTrainingEnv:
             side_nxy_min=float(merged_pool.get("contact_side_nxy_min", 0.50)),
             force_thresh=float(cfg["contact_head"]["force_threshold_n"]),
         )
+        perf = cfg.get("perf", ())
+        self.bridge.dirty_check = "dirty" in perf
+        self.accumulator = None
+        if "contacts" in perf:
+            from .m832_contacts import ContactAccumulator
+            self.accumulator = ContactAccumulator(self.bridge, self._gc.contacts)
+        self.substep_graph = None
+        if "graph" in perf:
+            from .m832_contacts import SubstepGraph
+            self.substep_graph = SubstepGraph(self.sim.physics, self.accumulator)
         self.env_origins = self.sim.scene.env_origins.clone()
 
         # Replay、Reference 快照池与不可变历史地形快照池（行索引严格一一对应）
@@ -477,34 +487,50 @@ class CylinderTrainingEnv:
 
         sim, manager = self.sim, self.sim.physics
         original_step = manager._step_solver
-        force = [target.new_zeros((self.num_envs, 2)) for _ in range(3)]
-        real = torch.zeros_like(force[0], dtype=torch.bool)
-        slots = torch.zeros_like(self.pmg.pool.active)
+        acc, graph = self.accumulator, self.substep_graph
+        # 捕获时不能在子步中插入主机计时栅栏。图内接触包含在总物理耗时。
+        profile_contacts = timing is not None and graph is None
+        if acc is None:
+            force = [target.new_zeros((self.num_envs, 2)) for _ in range(3)]
+            real = torch.zeros_like(force[0], dtype=torch.bool)
+            slots = torch.zeros_like(self.pmg.pool.active)
+        else:
+            acc.clear()
         substeps = 0
 
         def observe(s0, s1, control, contacts, dt):
             nonlocal substeps
             original_step(s0, s1, control, contacts, dt)
-            if timing is not None:
+            if profile_contacts:
                 torch.cuda.synchronize(self.device)
                 sense_start = perf_counter()
-            reading = self.bridge.read_contacts(s1, contacts_obj=self._gc.contacts)
-            for dest, key in zip(force, ("top_force", "side_force", "floor_force"), strict=True):
-                dest.copy_(torch.maximum(dest, reading[key]))
-            real.logical_or_(reading["real_contact"])
-            slots.logical_or_(reading["slot_contact"])
-            if timing is not None:
+            if acc is not None:
+                acc.observe(s1, substeps)
+            else:
+                reading = self.bridge.read_contacts(s1, contacts_obj=self._gc.contacts)
+                for dest, key in zip(force, ("top_force", "side_force", "floor_force"), strict=True):
+                    dest.copy_(torch.maximum(dest, reading[key]))
+                real.logical_or_(reading["real_contact"])
+                slots.logical_or_(reading["slot_contact"])
+            if profile_contacts:
                 torch.cuda.synchronize(self.device)
                 timing["contact"] = timing.get("contact", 0.) + perf_counter()-sense_start
             substeps += 1
 
+        if graph is not None:
+            manager._run_solver_substeps = graph
         manager._step_solver = observe
         try:
             after, valid = checked_physics(sim, before, target, isolate_recoverable=True)
         finally:
             manager._step_solver = original_step
-        if substeps != 8 or abs(substeps*manager._solver_dt-.02) > 1e-9:
+            if graph is not None:
+                manager._run_solver_substeps = graph.run
+        # 图重放不会再次进入 Python，真实执行次数由 GPU 计数器逐控制步核验。
+        if (acc is None and substeps != 8) or abs(8 * manager._solver_dt - .02) > 1e-9:
             raise RuntimeError(f"物理时钟错误：{substeps} 个子步，子步时长 {manager._solver_dt:g} s")
+        if acc is not None:
+            return after, valid, *acc.result()
         return after, valid, *force, real, slots
 
     @torch.no_grad()
