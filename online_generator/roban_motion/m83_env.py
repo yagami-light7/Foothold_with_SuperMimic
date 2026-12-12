@@ -290,6 +290,8 @@ class CylinderReplayBuffer(ReplayBuffer):
         batch["snap_row"] = self.data["snap_row"][rows, envs]
         batch["env_id"] = envs[:, 0]
         batch["task_category"] = self.data["task_category"][rows, envs]
+        if "source_category" in self.data:
+            batch["source_category"] = self.data["source_category"][rows, envs]
         for name in ("s1", "a_exec", "xi"):
             val = batch[name]
             batch[name] = torch.where(valid[..., None], val, val[:, :1])
@@ -466,6 +468,10 @@ class CylinderTrainingEnv:
         self.reason_counts = {r.name: 0 for r in TerminationReason}
         self.total_steps = 0
         self.task_category = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        if cfg.get("command_mix"):
+            self.source_category = torch.zeros_like(self.task_category)
+            self.replay.fields["source_category"] = ((), torch.long)
+            self.replay.data["source_category"] = torch.zeros_like(self.replay.data["task_category"])
 
         self.reset_envs(g.envs)
 
@@ -588,8 +594,14 @@ class CylinderTrainingEnv:
     def refresh_task_categories(self, env_ids):
         ids = list(env_ids)
         specs = [self.pmg.env_specs[i] for i in ids]
+        limit = self.cfg["curriculum_transitions"].get("stage_2_height_m", .025)
+        if self.cfg.get("command_mix"):
+            raw = [0 if s is None else s.source_category for s in specs]
+            if any(k not in range(5) for k in raw):
+                raise ValueError("课程指令缺少来源类别")
+            self.source_category[ids] = torch.as_tensor(raw, device=self.device)
         categories = [0 if s is None or s.stop_at_end else 1 if s.delta_z_range == (0., 0.) and not s.yaw_rate
-                      else 2 if max(map(abs, s.delta_z_range)) <= .02 and abs(s.yaw_rate) <= .08 else 3
+                      else 2 if max(map(abs, s.delta_z_range)) <= limit and abs(s.yaw_rate) <= .08 else 3
                       for s in specs]
         self.task_category[ids] = torch.as_tensor(categories, device=self.device, dtype=torch.long)
 
@@ -627,6 +639,7 @@ class CylinderTrainingEnv:
         contact_before = self.last_contact.clone()
         ep_before = self.episodes.clone()
         task_before = self.task_category.clone()
+        source = self.source_category.clone() if self.cfg.get("command_mix") else None
         tv_before = self.pmg.pool.terrain_version.clone()
 
         # 1) 发放当前票据并保存 Reference Snapshot 与不可变 Terrain Snapshot（行号与 Replay 严格对齐）
@@ -753,6 +766,7 @@ class CylinderTrainingEnv:
                 "terrain_version": tv_before,
                 "snap_row": torch.full((self.num_envs,), snap_row, device=self.device, dtype=torch.long),
                 "task_category": task_before,
+                **({"source_category": source} if source is not None else {}),
             })
         measure("replay")
 
@@ -786,6 +800,9 @@ class CylinderTrainingEnv:
             "n_ref_fault": int(term_info["reference_fault"].sum()),
             "n_terrain_fault": int((term_info["reason"] == int(TerminationReason.TERRAIN_FAULT)).sum()),
             "n_time_limit": int(term_info["time_limit"].sum()),
+            **(dict(episodes=len(reset_ids), episode_steps=int((f_before[reset_ids]+1).sum()),
+                    source_valid=torch.stack([((source == k) & term_info["valid_transition"]).sum()
+                                              for k in range(5)])) if source is not None else {}),
             **{f"task_valid_{k}": int(((task_before == k) & term_info["valid_transition"]).sum())
                for k in range(4) if self.cfg.get("mixed_curriculum", False)},
             "top_force": sub_top,
@@ -911,6 +928,8 @@ def run_holdout_evaluation(
             last_lo_tick = last_td_tick.clone()
 
             rec = {k: [] for k in ("root_pos", "root_quat", "joint_pos", "foot_pos", "cyl_cx", "cyl_cy", "cyl_tz", "cyl_bz", "cyl_r", "cyl_act", "cyl_st", "top_force", "real_contact")}
+            if cfg.get("record_action"):
+                rec.update(action=[], ref_joint=[])
 
             for step_i in range(max_steps):
                 st_b = env._sim_state()
@@ -945,6 +964,10 @@ def run_holdout_evaluation(
                     rec["root_pos"].append(st_a[0].cpu().numpy().copy())
                     rec["root_quat"].append(Rotation.from_matrix(st_a[1].cpu().numpy()).as_quat()[:, [3, 0, 1, 2]])
                     rec["joint_pos"].append(st_a[4].cpu().numpy().copy())
+                    if "action" in rec:
+                        rec["action"].append(action.cpu().numpy().copy())
+                        ref = g.ring.frames.read(g.envs, g.ring.head + alive.long())
+                        rec["ref_joint"].append(ref.joint_position.cpu().numpy().copy())
                     rec["foot_pos"].append(fp_a.cpu().numpy().copy())
                     rec["cyl_cx"].append(env.pmg.pool.center_x.cpu().numpy().copy())
                     rec["cyl_cy"].append(env.pmg.pool.center_y.cpu().numpy().copy())

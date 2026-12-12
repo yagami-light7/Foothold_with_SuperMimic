@@ -249,11 +249,11 @@ def benchmark(args, learner):
 
 
 @torch.no_grad()
-def physics(args):
+def physics(args, factory=setup):
     """在真实子步复制接触数据，图重放结束后用原版分类器逐行对照，避免两条物理轨迹自由漂移。"""
     from types import SimpleNamespace
 
-    learner = setup(args, args.group)
+    learner = factory(args, args.group)
     env = learner.env
     manager, acc, bridge = env.sim.physics, env.accumulator, env.bridge
     try:

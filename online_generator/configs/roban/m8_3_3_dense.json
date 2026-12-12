@@ -1,0 +1,16 @@
+{
+  "prior": "assets/motion_priors/roban/neutral_fw_arm_prior.npz",
+  "source_checkpoint": "m8_3_2/training/A_dense/final.pt",
+  "seed": 833,
+  "eval_seed": 83271,
+  "extra_seeds": [83371, 83372, 83373],
+  "hours": 10,
+  "reserve_seconds": 1200,
+  "stage_fractions": [0.07, 0.25, 0.40, 0.28],
+  "command_mix": [
+    [0.15, 0.50, 0.20, 0.10, 0.05],
+    [0.15, 0.50, 0.20, 0.10, 0.05],
+    [0.10, 0.25, 0.35, 0.20, 0.10],
+    [0.10, 0.15, 0.35, 0.25, 0.15]
+  ]
+}

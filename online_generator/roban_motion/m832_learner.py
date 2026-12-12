@@ -191,7 +191,8 @@ class TgiLearner(M83Learner):
         immediate, bootstrap, diag = event_return(reward, terminal, values, events, self.gamma)
         pathwise = -(immediate + bootstrap).mean()
         started = perf_counter()
-        lr = score_loss(reward, terminal, values, torch.stack(scores), self.gamma, self.lam)
+        lr = score_loss(reward, terminal, values, torch.stack(scores), self.gamma, self.lam,
+                        getattr(self, "standardize", None))
         diag.update(pathwise_loss=pathwise, score_loss=lr, score_ms=reward.new_tensor(1000 * (perf_counter() - started)))
         if events is None:
             diag["event_steps"] = torch.full_like(diag["effective_horizons"], -1)

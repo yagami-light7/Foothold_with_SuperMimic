@@ -20,7 +20,6 @@ from .m311_solver import DT
 from .m3_11 import PROJECT, setup
 from .m71_experiments import Capture
 from .m71_foot import Anchors
-from .m771_perf import GpuMonitor
 from .m82_runtime import (
     NewtonCylinderBridge,
     ProceduralMotionGenerator,
@@ -1138,6 +1137,7 @@ def run_e4_benchmark(out_dir: Path, cfg: dict[str, Any], device: str) -> dict[st
             ))
 
             # ---- B) 在线生成完整吞吐与分项延迟（3 次重复，每次 steps 步） ----
+            from .m771_perf import GpuMonitor
             mon = GpuMonitor(interval_s=0.2)
             mon.start()
             step_lat_ms = []

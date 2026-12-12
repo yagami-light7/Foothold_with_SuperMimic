@@ -124,7 +124,7 @@ class ProceduralMotionGenerator:
         backend = gcfg["ik"]["cuda_backend"] if self.device.type == "cuda" else "torch"
         self.generator = Generator(
             cpu,
-            PROJECT / gcfg["prior"],
+            PROJECT / cfg.get("prior", gcfg["prior"]),
             self.num_envs,
             device=self.device,
             terrain=self.terrain,
@@ -358,6 +358,7 @@ class ProceduralMotionGenerator:
                 start_tick = max(ear, last.touchdown + 4)
                 mod_spec = GaitCommandSpec(
                     mode=spec.mode,
+                    source_category=spec.source_category,
                     step_length=spec.step_length,
                     step_frequency=spec.step_frequency,
                     yaw_rate=spec.yaw_rate,
@@ -380,6 +381,7 @@ class ProceduralMotionGenerator:
                 start_pose = (np.array([rp[0], rp[1], 0.0]), 0.0)
                 mod_spec = GaitCommandSpec(
                     mode=spec.mode,
+                    source_category=spec.source_category,
                     step_length=spec.step_length,
                     step_frequency=spec.step_frequency,
                     yaw_rate=spec.yaw_rate,
@@ -461,11 +463,29 @@ class ProceduralMotionGenerator:
                 if timing is not None:
                     timing["goal_first_sampling"] = timing.get("goal_first_sampling", 0.) + perf_counter()-started
 
+        # 分项嵌套在 online_generator 内，仅诊断轮次使用同步计时。
+        def stamp(key=None):
+            from time import perf_counter
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            now = perf_counter()
+            if key:
+                timing[key] = timing.get(key, 0.) + now - started
+            return now
+
+        if timing is not None:
+            started = stamp()
         self._submit_due_for_envs(g.envs[active_mask], force=False)
+        if timing is not None:
+            started = stamp("submission")
         ready = g.ensure_future()
+        if timing is not None:
+            started = stamp("ensure")
         # 每 20 步统一将所有活跃环境补满至 head+86，消除异步 Reset 与动态改令造成的补窗相位碎片化
         if self._step_counter % 20 == 0:
             ready = g.ensure_future(minimum=g.future)
+            if timing is not None:
+                stamp("refill")
         return ready
 
 

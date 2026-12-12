@@ -29,6 +29,7 @@ class GaitCommandSpec:
     num_steps: int = 10
     first_foot: int = 0
     stop_at_end: bool = True
+    source_category: int = -1  # 记录原始课程，避免从高度反推类别
 
 
 @dataclass(frozen=True)

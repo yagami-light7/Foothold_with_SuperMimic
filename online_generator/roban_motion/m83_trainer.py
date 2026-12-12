@@ -408,6 +408,9 @@ class M83Learner:
             out.append(last)
         return torch.stack(out[::-1], dim=0)
 
+    def update_critic_norm(self, features):
+        self.critic.norm.update(features)
+
     def _clip(self, module):
         strict = self.cfg.get("strict_finite", False)
         deferred = strict and "async" in self.perf
@@ -500,7 +503,7 @@ class M83Learner:
         if measure_split:
             torch.cuda.synchronize(self.device)
             tc0 = perf_counter()
-        self.critic.norm.update(feat_det)
+        self.update_critic_norm(feat_det)
         y = self.critic_targets(feat_det, rew_det, term_det)
         x_flat = feat_det[:-1].flatten(0, 1)
         y_flat = y.flatten()
@@ -522,6 +525,8 @@ class M83Learner:
         if deferred:
             # 日志和计数只在一轮结束时统一回传。保留原先 Python 双精度均值。
             avg = lambda xs: torch.stack(xs).double().mean()
+            if self.cfg.get("command_mix"):
+                timing["imagined_reward"] = rew_det.mean()
             stats = dict(wm_loss=avg(wm_losses), wm_state_loss=avg(wm_s_losses), wm_contact_loss=avg(wm_c_losses),
                          v_loss=avg(v_losses), pi_loss=pi_loss_val, pi_gradnorm=pi_gn_val, grad_clipped=grad_clipped,
                          k0_cut_ratio=(diag["effective_horizons"] == 0).float().mean())
@@ -529,6 +534,8 @@ class M83Learner:
                         "first_event_ratio", "pathwise_loss", "score_loss", "score_ms"):
                 if key in diag:
                     stats[key] = diag[key].detach()
+            if "imagined_reward" in timing:
+                stats["imagined_reward"] = timing["imagined_reward"]
             if "actor_update_norm" in timing:
                 stats["actor_update_norm"] = timing["actor_update_norm"]
             counts = {}

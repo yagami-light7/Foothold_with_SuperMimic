@@ -42,9 +42,9 @@ def event_return(reward, terminal, values, events, gamma):
     )
 
 
-def score_loss(reward, terminal, values, log_probability, gamma, lam):
+def score_loss(reward, terminal, values, log_probability, gamma, lam, standardize=None):
     with torch.no_grad():
         adv = lambda_returns(reward, terminal, values, gamma, lam) - values[:-1]
-        adv = (adv - adv.mean()) / (adv.std(unbiased=False) + 1e-6)
+        adv = standardize(adv) if standardize else (adv - adv.mean()) / (adv.std(unbiased=False) + 1e-6)
         alive = torch.cat((torch.ones_like(terminal[:1]), (1 - terminal[:-1]).cumprod(0)), dim=0)
     return -(alive * log_probability * adv).mean()
