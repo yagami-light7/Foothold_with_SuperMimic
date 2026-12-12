@@ -24,9 +24,11 @@ def finish_media(out):
                                 scenes=((7, "Standing"), (0, "Equal cylinders"), (1, "Continuous ascent"),
                                         (2, "Continuous descent"), (3, "Random heights"),
                                         (4, "Turn and height change"), (6, "Dynamic command switch")))
+    print("[M8.3.2] 对比视频已完成，开始生成训练图表", flush=True)
     render_figures(out)
     for group in GROUPS:
         (out / "evaluation" / f"{group}.npz").unlink()
+    print("[M8.3.2] 已生成 videos/abc_comparison.mp4 和 figures/training.pdf", flush=True)
 
 
 def main():

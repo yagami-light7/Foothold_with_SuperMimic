@@ -214,7 +214,8 @@ def render_video_abc_comparison(out_dir: Path, media_tracks: dict[str, dict[str,
     avail = list(media_tracks)
     if not avail:
         return
-    print("[M8.3 MEDIA 1/3] 渲染 abc_comparison.mp4...", flush=True)
+    # 子版本可能仅复用这一项，避免显示与实际任务无关的进度。
+    print(f"[{milestone}] 开始渲染 {filename}", flush=True)
     robot = RobanModel()
     fonts = _fonts()
     v_path = out_dir / "videos" / filename
