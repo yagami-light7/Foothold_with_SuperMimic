@@ -89,6 +89,13 @@ def test_dense_edge_gradient():
 def test_budget_and_commands():
     for batch in (512, 1024):
         assert sum(rollout_steps(i, batch)*batch for i in range(1, 81)) == 640*80
+    # 改变并行环境数时，每个测量窗口都应走完指定控制步，不能遗漏只更新的轮次。
+    for batch in (256, 512, 640, 768, 896, 1024, 1280):
+        for steps in (80, 160, 400):
+            rounds, remainder = divmod(steps*batch, 640)
+            counts = [rollout_steps(i, batch) for i in range(1, rounds+1)]
+            assert not remainder and min(counts) >= 0 and sum(counts) == steps
+            assert (0 in counts) == (batch > 640)
     rng = np.random.default_rng(833)
     for i in range(4000):
         category = i % 5
@@ -99,6 +106,38 @@ def test_budget_and_commands():
         assert spec.source_category == category
         assert .15 <= spec.step_length <= .25 and .6 <= spec.step_frequency <= 1.
         assert abs(spec.yaw_rate) <= .15 and max(map(abs, spec.delta_z_range)) <= .05
+
+
+def test_benchmark_snapshot_binding():
+    """软终止和奖励使用相同的回放列序，退出基准后释放绑定。"""
+    from types import SimpleNamespace
+    import pytest
+
+    pytest.importorskip("isaaclab_newton")
+    from roban_motion.m83_env import CylinderTerrainReward
+    from roban_motion.m833_batch_bench import snapshot_rollout
+
+    reward = CylinderTerrainReward.__new__(CylinderTerrainReward)
+    reward.terrain = SimpleNamespace(count=768)
+    reward._bound_terrain = reward._bound_ids = None
+    start = dict(snap_row=torch.arange(256), env_id=torch.arange(255, -1, -1))
+
+    def at(rows, ids):
+        return SimpleNamespace(count=len(rows), heights=1000*rows + ids)
+
+    def imagine(batch):
+        with reward.bind_terrain(at(batch["snap_row"], batch["env_id"])):
+            expected = reward._active_terrain().heights.repeat(16)
+        ids = reward._expand_ids(4096, torch.device("cpu"))
+        return expected, reward._active_terrain().heights[ids]
+
+    env = SimpleNamespace(terrain_reward=reward, terrain_snapshots=SimpleNamespace(terrain_at=at))
+    learner = SimpleNamespace(env=env, imagined_rollout=imagine)
+    with pytest.raises(RuntimeError, match="地形批次维度不匹配"):
+        learner.imagined_rollout(start)
+    expected, actual = snapshot_rollout(learner)(start)
+    assert torch.equal(expected, actual)
+    assert reward._active_terrain() is reward.terrain
 
 
 def test_reset_template_and_rejected_block():
