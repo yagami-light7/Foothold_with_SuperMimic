@@ -87,7 +87,7 @@ class Learner(TgiLearner):
         return norm
 
 
-def setup(output, batch, rank=0, *, physics=False):
+def setup(output, batch, rank=0, *, physics=False, fast_reset=True):
     cfg, terrain = settings(batch, rank)
     device = "cuda:0"
     _, pars, motion, task = _load_task_source(device)
@@ -97,4 +97,9 @@ def setup(output, batch, rank=0, *, physics=False):
         cfg.pop("command_mix")
     env = CylinderTrainingEnv(batch, cfg, terrain, task, motion, pars, device=device, seed=cfg["seed"],
                               curriculum_type=UnifiedCylinderCurriculum if physics else Curriculum)
+    if fast_reset and not physics:
+        from .m833_reset import CylinderReset
+        # 集中复位时每个足底角点还要与全部柱位广播，复用 Foothold 的分块检查限制临时显存。
+        env.pmg.generator.foothold._tile_rows = 8192
+        env.pmg.reset_solver = CylinderReset.from_initial_batch(env.pmg)
     return Learner(env, nets, cfg)

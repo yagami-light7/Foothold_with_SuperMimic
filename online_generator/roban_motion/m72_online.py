@@ -72,6 +72,8 @@ class RefinedTerrainGenerator(TerrainMotionGenerator):
     def __init__(self, *args, continuous=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.continuous = continuous
+        # 列号为固定模型属性。用设备上的零维张量作索引会在逐帧求解时同步主机。
+        self.root_z_column = int(self.fk.translate[2])
         # 水平 Root 修正偏置（root_xy - guide_xy）的速度与加速度硬约束，消除 IK 级间切换的水平瞬移。
         self.xy_limit = .25*.02
         self.xy_accel_limit = 8.*.02**2
@@ -116,7 +118,7 @@ class RefinedTerrainGenerator(TerrainMotionGenerator):
             return super()._motion_target(foot, p, r, posture, previous, older, old_target, older_target,
                                           tick, reach, terrain_ids)
         xyz = self.fk.translate
-        xy, z = xyz[:2], xyz[2]
+        xy, z = xyz[:2], self.root_z_column
         cap_xy, cap_z = self.solver.local_limits[:2], self.solver.local_limits[2]
         lo_z, hi_z = z_interval(previous[:, z], older[:, z], tick, self.root.z_limit, self.root.accel_limit)
         # 先与原局部修正盒取交集；在保证时间连续区间非空的前提下，不允许局部 IK 将 Root Z 推高到规划上界 cap 之上。

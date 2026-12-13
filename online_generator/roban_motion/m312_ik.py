@@ -275,7 +275,7 @@ class HybridIK:
             count += need
         return q, count
 
-    def _validate(self, q, target, low, high, age, active, previous_sole, previous_contacts):
+    def _validate(self, q, target, low, high, age, active, previous_sole, previous_contacts, *, block=False):
         fk, cfg = self.fk, self.settings
         pose = fk.configuration(q)
         err_p = torch.linalg.vector_norm(pose.foot_position-target.sole, dim=-1).amax(-1)
@@ -284,6 +284,10 @@ class HybridIK:
         ground, depth = geometry_clearance(self.geometry, pose, target)
         drift = torch.zeros_like(err_p)
         if previous_sole is not None:
+            if block:
+                # 复位试算块按环境、时间排列。首帧继承已发布足位，其余取真实 FK 的上一帧。
+                feet = pose.foot_position.reshape(len(previous_sole), -1, 2, 3)
+                previous_sole = torch.cat((previous_sole[:, None], feet[:, :-1]), 1).flatten(0, 1)
             lock = previous_contacts & target.contacts & (age > 0)[:, None]
             dist = torch.linalg.vector_norm(pose.foot_position-previous_sole, dim=-1)
             drift = torch.where(lock, dist, 0.).amax(-1)
@@ -295,7 +299,8 @@ class HybridIK:
               & (depth <= self.geometry.depth_tolerance) & (drift <= .0002))
         return pose, ok, err_p, err_r, box, ground.amin(-1), depth, drift
 
-    def _fixed_stage(self, guess, target, previous, older, age, active_mask, previous_sole, previous_contacts):
+    def _fixed_stage(self, guess, target, previous, older, age, active_mask, previous_sole, previous_contacts,
+                     *, trial=None):
         low, high = self.original._bounds(previous, age, target)
         finite = torch.isfinite(torch.cat((guess, previous, older, target.root, target.root_q, target.posture,
                                            target.sole.flatten(1), target.sole_q.flatten(1),
@@ -304,10 +309,12 @@ class HybridIK:
         finite &= (torch.linalg.vector_norm(target.root_q, dim=-1)-1.).abs() <= 2e-6
         box = (low <= high).all(-1)
         eligible = active_mask & finite & box
-        q, it = self.fixed(target, previous, older, low, high)
+        # 外部试算已按相同的边界和暖启顺序求解，仅合并各帧的验收工作。
+        q, it = self.fixed(target, previous, older, low, high) if trial is None else trial
         q = choose(age == 0, guess, q)
         it = torch.where((age > 0) & eligible, it, 0)
-        state = self._validate(q, target, low, high, age, eligible, previous_sole, previous_contacts)
+        state = self._validate(q, target, low, high, age, eligible, previous_sole, previous_contacts,
+                               block=trial is not None)
         if self.branch_consistent:
             # 捕获分块和普通路径使用同一判据，异常构型不能进入下一帧暖启。
             state = (state[0], state[1] & ~((age > 0) & self.branch_risk(q, target, previous)), *state[2:])

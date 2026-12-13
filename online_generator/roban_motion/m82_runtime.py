@@ -159,6 +159,7 @@ class ProceduralMotionGenerator:
         self.sampling_stats = SamplingStats()
         self.submission_rejects = 0
         self._step_counter = 0
+        self.reset_solver = None
 
     def _submit_due_for_envs(self, env_ids: torch.Tensor, *, force: bool = True):
         """将已进入 86 帧发布视界的待提交足步分配支撑柱并原子提交给 Generator。"""
@@ -307,9 +308,11 @@ class ProceduralMotionGenerator:
             two_foot_start=True,
             stance_width=float(self.cfg["robot"]["stance_width_m"]),
         )
-        # 使用零参数命令复位生成器，所有三维步态通过 submit_footsteps 驱动
-        zero_cmd = torch.zeros((len(env_ids), 3), device=self.device, dtype=torch.float64)
-        self.generator.reset(env_ids, gait_commands=zero_cmd, terrain_ids=env_ids)
+        # 稀疏复位复用双柱起点，集中复位沿用原批量，避免生成额外的大尺寸求解图。
+        solver = self.reset_solver
+        if solver is None or len(env_ids) > 16 or not solver.available(self):
+            solver = None
+            self.generator.reset(env_ids, terrain_ids=env_ids)
 
         all_seqs: list[list[PlannedStep]] = []
         for local_i, (e, spec) in enumerate(zip(env_ids.tolist(), specs, strict=True)):
@@ -325,8 +328,14 @@ class ProceduralMotionGenerator:
             self.env_specs[e] = spec
             all_seqs.append(seq)
 
+        # 首步进入视界的环境仍走真实的地形分配、提交和轨迹生成。
+        if solver is not None:
+            solver.restore(env_ids, all_seqs)
         self._submit_due_for_envs(env_ids)
-        self.generator.ensure_future()
+        if solver is None:
+            self.generator.ensure_future()
+        else:
+            self.generator.ensure_future(reset_solver=solver)
         return all_seqs
 
     @torch.no_grad()

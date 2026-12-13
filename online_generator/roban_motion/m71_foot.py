@@ -98,8 +98,8 @@ def forecast_tail(gait, cursor, command, toes, count, *, state_only=False):
     return type(cursor)(*(torch.stack(x, dim=1) for x in zip(*extra, strict=True)))
 
 
-def planning_window(generator, ids):
-    """从 M7.0 足步环读 86 帧，再预测不可发布的 Root 前瞻工作段。"""
+def planning_gait(generator, ids):
+    """读足步环并生成根部规划的前瞻段，暂不查询地形和外部足步。"""
     g, ring = generator, generator.ring
     offsets = torch.arange(g.future+1, device=ids.device)
     ticks = ring.head[ids, None]+offsets
@@ -113,13 +113,19 @@ def planning_window(generator, ids):
     state = type(state)(*(torch.cat((x, y), 1) for x, y in zip(state, extra, strict=True)))
     ticks = state.tick
     version = torch.cat((version, ring.revision[ids, None].expand(-1, count)), 1)
-    with torch.profiler.record_function("terrain.foothold"):
-        window = g._preview_window(ids, ticks, state, version, torch.ones_like(ticks, dtype=torch.bool))
     recent = torch.cat((state.completed[:, :1], state.completed[:, :-1]), 1)
     flat = type(state)(*(x.flatten(0, 1) for x in state))
     landed = state.completed != recent
     legacy = g.gait.observe(flat, landed.reshape(-1), (state.completed-1).remainder(2).reshape(-1))
     legacy = FootNode(*(x.reshape(*ticks.shape, *x.shape[1:]) for x in legacy))
+    return state, version, legacy
+
+
+def planning_window(generator, ids):
+    """从 M7.0 足步环读 86 帧，再预测不可发布的 Root 前瞻工作段。"""
+    state, version, legacy = planning_gait(generator, ids)
+    with torch.profiler.record_function("terrain.foothold"):
+        window = generator._preview_window(ids, state.tick, state, version, torch.ones_like(state.tick, dtype=torch.bool))
     return window, legacy, state.command
 
 

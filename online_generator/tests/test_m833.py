@@ -68,6 +68,57 @@ def test_budget_and_commands():
         assert abs(spec.yaw_rate) <= .15 and max(map(abs, spec.delta_z_range)) <= .05
 
 
+def test_reset_template_and_rejected_block():
+    """旧回合移出环头后复位两个非连续环境，拒绝首个试算块并验证原求解回退。"""
+    import json
+    from dataclasses import replace
+
+    from roban_motion.m3_11 import PROJECT, setup
+    from roban_motion.m82_runtime import ProceduralMotionGenerator
+    from roban_motion.m833_reset import CylinderReset
+
+    cfg = json.loads((PROJECT / "configs/roban/m8_2.json").read_text())
+    cfg["prior"] = "assets/motion_priors/roban/neutral_fw_arm_prior.npz"
+    p = ProceduralMotionGenerator(setup()[2], 3, cfg, device="cpu", use_cuda_graphs=False)
+    g = p.generator
+    rng = np.random.default_rng(833)
+    p.reset_envs(g.envs, [None]*3, rng)
+    fast = CylinderReset(p, 0, int(g.ring.tail[0]) + 1)
+    # CPU 直接执行相同的试算函数，图捕获由真实 CUDA 配对基准覆盖。
+    calls = []
+
+    def reject_once(*args):
+        frames, history = fast._solve(*args)
+        if not calls:
+            frames.quality[:, 4] = False
+        calls.append(True)
+        return frames, history
+
+    fast.graph = reject_once
+    ids = g.envs[[2, 0]]
+    specs = [replace(sample_command(rng, 1, 2, 10, 0.), step_frequency=.90), None]
+    seed = rng.bit_generator.state
+    p.reset_envs(ids, specs, rng)
+    assert p.submitted_steps[2] and not p.submitted_steps[0]
+    expected = [x[ids] for x in g.ring.frames.data]
+    before = g.ring.episode.clone()
+    g.step_training(torch.ones_like(g.envs, dtype=torch.bool), refill=False)
+    other = [x[1].clone() for x in g.ring.frames.data]
+    rng.bit_generator.state = seed
+    p.reset_solver = fast
+    p.reset_envs(ids, specs, rng)
+    assert len(calls) == 8 and not g.failures()
+    assert g.ring.head.tolist() == [0, 1, 0]
+    assert (g.ring.episode - before).tolist() == [1, 0, 1]
+    assert g.ring.tail[ids].tolist() == [75, 75]
+    for x, original, survivor in zip(g.ring.frames.data, expected, other, strict=True):
+        torch.testing.assert_close(x[ids], original, atol=1e-9, rtol=0)
+        assert torch.equal(x[1], survivor)
+    assert g.ring.slot_version[2, 0] + 1 == g.ring.slot_version[2, 1]
+    assert g.ring.slot_version[0, 0] == g.ring.slot_version[0, 75]
+    assert g.ring.get(ids, g.ring.head[ids], before[ids]).valid.tolist() == [False, False]
+
+
 def test_shrink_replay():
     from roban_motion.m833_sync import shrink_replay
     import pytest

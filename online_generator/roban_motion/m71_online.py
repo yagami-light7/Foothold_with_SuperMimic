@@ -177,7 +177,7 @@ class TerrainMotionGenerator(TerrainTemporalGenerator):
                              (posture-2*old_target+older_target)/DT**2, foot.contacts, reach, terrain_ids)
 
     @torch.no_grad()
-    def ensure_future(self, minimum=FUTURE):
+    def ensure_future(self, minimum=FUTURE, *, reset_solver=None):
         if not self.publish_terrain:
             return super().ensure_future(minimum)
         if not 0 <= minimum <= self.future:
@@ -197,8 +197,12 @@ class TerrainMotionGenerator(TerrainTemporalGenerator):
             cut = torch.minimum(head+self.protect, old_tail)
             ring.tail[ids] = torch.where(changed[ids], cut, old_tail)
             self.motion_version[ids] = ring.revision[ids]
+            # 除本次复位外如有其他待补窗行，整批沿用原来的规划。
+            if reset_solver is not None and not reset_solver.matches(ids, head, old_tail):
+                reset_solver = None
             with torch.profiler.record_function("terrain.foot_course"):
-                window, legacy, command = planning_window(self, ids)
+                window, legacy, command = (planning_window(self, ids) if reset_solver is None
+                                           else reset_solver.window(ids))
                 current_foot = self.feet_history.read(ids, head)
                 since = self.support_history.read(ids, head).since
                 course = foot_course(self, ids, window, legacy, self.anchors.read(ids, head), current_foot, since, command)
@@ -208,12 +212,17 @@ class TerrainMotionGenerator(TerrainTemporalGenerator):
                 active = (ring.tail[ids] < wanted[ids]) & (self.motion_failure[ids] == 0)
                 if not bool(active.any()):
                     break
-                self._publish_block(ids, course, wanted[ids], renew, active)
+                if reset_solver is None:
+                    self._publish_block(ids, course, wanted[ids], renew, active)
+                else:
+                    self._publish_block(ids, course, wanted[ids], renew, active, reset_solver=reset_solver)
                 renew = torch.zeros_like(renew)
         return self.initialized & (self.motion_failure == 0) & (ring.tail-ring.head >= minimum)
 
-    def _publish_block(self, ids, course, goal, renew, active):
+    def _publish_block(self, ids, course, goal, renew, active, *, reset_solver=None):
         ring, root, fk = self.ring, self.root, self.fk
+        if reset_solver is not None:
+            root = reset_solver.root
         tail = ring.tail[ids]
         missing = torch.where(active, goal-tail, 0)
         count = min(self.refill, int(missing.max()))
@@ -246,6 +255,11 @@ class TerrainMotionGenerator(TerrainTemporalGenerator):
         previous = history.solution[:, -1]
         old_target, older_target = history.posture[:, -1], history.posture[:, -2]
         previous_frame = ring.frames.read(ids, tail)
+        # 试算通过整块验收才写入。任意帧需要修正时，仍从原暖启状态逐帧处理。
+        if reset_solver is not None and reset_solver.publish(
+                ids, ticks[:, :count], missing, offsets[:, :count], course, post,
+                plan, trace["cap"][:, :count], history, previous_frame):
+            return
         alive = active
         terrain_ids = self.terrain_ids[ids]
         for j in range(count):
