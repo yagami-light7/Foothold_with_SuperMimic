@@ -5,10 +5,10 @@ variant=m8_3_3
 session=roban-m833
 gpu1=1
 cpu1=8
-if [[ "${1:-}" == b512 ]]; then
+if [[ "${1:-}" == b512 || "${1:-}" == stable ]]; then
   # 旧任务的检查点、日志及未提交的指标尾部均原地保留。
-  variant=m8_3_3_b512
-  session=roban-m833-b512
+  variant=m8_3_3_$1
+  session=roban-m833-$1
   gpu1=7
   cpu1=64
   shift
@@ -86,10 +86,15 @@ if [[ "$gpu1" == 7 ]]; then
   [[ $# == 0 ]] || { echo 'b512 模式自动选择两卡、每卡 512 环境'; exit 2; }
   set -- 512
   if [[ "$mode" == bench || "$mode" == start ]]; then
-    test -s "$source_out/training/last.pt"
     [[ ! -e "$out/training/metrics.csv" && ! -e "$out/training/last.pt" ]] ||
-      { echo '已有 B512 记录，使用 b512 resume'; exit 2; }
-    cmd+=(--migrate)
+      { echo '已有训练记录，禁止重复导入'; exit 2; }
+    if [[ "$variant" == m8_3_3_stable ]]; then
+      for rank in 0 1; do test -s "$base/results/m8_3_3_b512/training/rank${rank}_0.pt"; done
+      cmd+=(--recover)
+    else
+      test -s "$source_out/training/last.pt"
+      cmd+=(--migrate)
+    fi
   fi
 fi
 case "$mode" in

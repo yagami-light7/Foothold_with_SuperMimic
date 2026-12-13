@@ -40,17 +40,50 @@ def compare(rank, url):
                     loss *= sync.mask_scale(weight)
                 loss.backward()
                 if model is net:
-                    sync.gradients(net, audit=True)
+                    sync.gradients(net, audit=True, label="数学对照")
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
                 optimizer.step()
             torch.testing.assert_close(net.state_dict(), ref.state_dict())
             torch.testing.assert_close(opt.state_dict(), ref_opt.state_dict())
+        import pytest
+        if rank == 1:
+            net.weight.grad.fill_(float("inf"))
+        with pytest.raises(FloatingPointError, match="规约前.*规约后"):
+            sync.gradients(net, label="单卡非有限注入")
     finally:
         dist.destroy_process_group()
 
 
 def test_joint_update(tmp_path):
     mp.spawn(compare, args=((tmp_path/"sync").as_uri(),), nprocs=2)
+
+
+def test_dense_edge_gradient():
+    """同一点的真实高度保持不变。只去除边缘代理，Root 高度仍反传。"""
+    import pytest
+    from types import SimpleNamespace
+
+    pytest.importorskip("isaaclab_newton")
+    from roban_motion.m833_learner import SPEC
+    from roban_motion.m83_trainer import M83Learner
+    from roban_motion.m82_terrain import CylinderPool, AnalyticCylinderTerrain
+
+    pool = CylinderPool(1, device="cpu")
+    pool.reset(torch.tensor([0]), start_xy=(0., 0.), start_radius=.135)
+    terrain = AnalyticCylinderTerrain(pool)
+    p = torch.tensor([[0., 0., .7697]], requires_grad=True)
+    rot = torch.eye(3)[None].requires_grad_()
+
+    def sample(cfg):
+        learner = SimpleNamespace(cfg=cfg, wm_type="dense")
+        grid, _ = M83Learner.query_wm_terrain(learner, (p, rot), terrain, surrogate_grad=True)
+        grad, = torch.autograd.grad(grid[0, 0, 19, 15], p)
+        return grid.detach(), grad[0]
+
+    old, original = sample({})
+    new, fixed = sample(SPEC)
+    assert torch.equal(old, new) and original[0].abs() > 1
+    assert fixed[:2].abs().sum() == 0 and fixed[2] == original[2] and fixed[2] < 0
 
 
 def test_budget_and_commands():

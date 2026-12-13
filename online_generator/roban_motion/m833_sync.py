@@ -93,7 +93,7 @@ class Reduction:
         return local.clamp_min(1) / self.mean(local.clone()).clamp_min(1 / self.size)
 
     @torch.no_grad()
-    def gradients(self, module, *, audit=False):
+    def gradients(self, module, *, audit=False, label=None):
         grads = [p.grad for p in module.parameters() if p.requires_grad]
         if not grads or any(g is None for g in grads):
             raise RuntimeError("训练网络存在未参与反传的参数")
@@ -104,10 +104,38 @@ class Reduction:
             parts = [torch.empty_like(flat) for _ in range(self.size)]
             dist.all_gather(parts, flat)
         self.mean(flat)
+        # 两卡在同一个规约结果上决策，异常梯度不进入优化器。仅异常时重算双精度统计。
+        if label is not None and not torch.isfinite(torch.linalg.vector_norm(flat)):
+            def describe(v):
+                return (f"非有限元素 {int((~v.isfinite()).sum())} "
+                        f"绝对值最大 {float(v.abs().max()):.6g} FP64范数 {float(v.double().norm()):.6g}")
+            local = torch.cat([g.flatten() for g in grads])
+            raise FloatingPointError(f"rank {dist.get_rank()} {label} 规约前 {describe(local)} 规约后 {describe(flat)}")
         if audit:
             torch.testing.assert_close(flat, torch.stack(parts).mean(0), rtol=1e-5, atol=1e-7)
         for g, chunk in zip(grads, flat.split([g.numel() for g in grads]), strict=True):
             g.copy_(chunk.view_as(g))
+
+
+def validate_j12791(saved, cfg, rank):
+    """只导入已核实的 B512 槽 0。原断点的 last.pt 指向失稳后的另一轮。"""
+    expected = dict(commit="bab4554d0b3ff4c90a28ef122bef70aca7af7f0d", world=2, rank=rank,
+                    iter=12791, iteration=12791, slot=0, phase=1, curriculum_stage=2,
+                    wall_s=7861.232908205129, total_steps=10942, physics_clock="8x2.5ms",
+                    valid_transitions=(8236008, 8236006)[rank])
+    if any(saved[k] != v for k, v in expected.items()):
+        raise ValueError("J12791 分片与已核实的版本、时钟或有效转移数不符")
+    if (cfg.get("dense_edge_surrogate") is not False or "dense_edge_surrogate" in saved["cfg"]
+            or saved["cfg"] | {"dense_edge_surrogate": False} != cfg):
+        raise ValueError("恢复时仅允许关闭 Dense 圆柱边缘代理梯度")
+    for key in ("reference", "terrain", "replay"):
+        if saved[key]["ptr"] != 190 or saved[key]["size"] != 256:
+            raise ValueError(f"{key} 的回放时钟不一致")
+    for key, count in (("opt_pi", 6697), ("opt_wm", 51164), ("opt_critic", 204656)):
+        states = saved[key]["state"].values()
+        if not states or any(int(x["step"]) != count or not torch.isfinite(x["exp_avg"]).all()
+                             or not torch.isfinite(x["exp_avg_sq"]).all() for x in states):
+            raise ValueError(f"{key} 的 Adam 状态异常")
 
 
 def shrink_replay(saved, batch):

@@ -2,6 +2,7 @@
   "prior": "assets/motion_priors/roban/neutral_fw_arm_prior.npz",
   "source_checkpoint": "m8_3_2/training/A_dense/final.pt",
   "seed": 833,
+  "dense_edge_surrogate": false,
   "eval_seed": 83271,
   "extra_seeds": [83371, 83372, 83373],
   "hours": 10,

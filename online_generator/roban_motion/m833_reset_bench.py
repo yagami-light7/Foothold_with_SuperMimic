@@ -66,7 +66,7 @@ def summary(values):
 
 
 @torch.no_grad()
-def paired(env, repeats):
+def paired(env, repeats, *, rank=None):
     p = env.pmg
     g, fast = p.generator, p.reset_solver
     assert fast is not None
@@ -74,6 +74,7 @@ def paired(env, repeats):
     # 交替先后次序。两次都清除派生缓存，避免回拨版本后命中上一次计算结果。
     counters = (env.episodes, env.provider.episode, g.ring.episode, g.ring.revision,
                 p.pool.next_support_id, p.pool.terrain_version)
+    results = {}
     for name, n in (("站立", 1), ("待提交", 1), ("即时提交", 1), ("课程", 1),
                     ("双行", 2), ("混合", 4), ("整批", env.num_envs)):
         rounds = repeats if n <= 2 else min(repeats, 5)
@@ -119,9 +120,11 @@ def paired(env, repeats):
                         submitted += sum(bool(row[2]) for row in queues)
                 if untouched:
                     assert compare(untouched, state(env, g.envs[:1])) == 0
-        print(name, rounds, "已提交行数", submitted, "均值/P50/P95 ms",
+        print(name if rank is None else f"rank {rank} {name}", rounds, "已提交行数", submitted, "均值/P50/P95 ms",
               summary(times[0]), summary(times[1]), "最大误差", error, flush=True)
+        results[name] = (times, error)
     p.reset_solver = fast
+    return results
 
 
 def rollout(learner, steps):

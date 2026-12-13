@@ -67,6 +67,7 @@ class Learner(TgiLearner):
         self.standardize = self.reduce.standardize
         self.audit = False
         self.gradients = {}
+        self.iteration = 0
         self.sources = torch.zeros(5, device=self.device, dtype=torch.long)
 
     def update_critic_norm(self, features):
@@ -81,7 +82,9 @@ class Learner(TgiLearner):
         return tuple(x * scale for x in losses)
 
     def _clip(self, module):
-        self.reduce.gradients(module, audit=self.audit and module not in self.gradients)
+        name = "WM" if module is self.wm else "Actor" if module is self.pi else "Critic"
+        label = f"J{self.iteration} {name} 第 {len(self.gradients.get(module, ()))+1} 次更新"
+        self.reduce.gradients(module, audit=self.audit and module not in self.gradients, label=label)
         norm = super()._clip(module)
         self.gradients.setdefault(module, []).append(norm.detach())
         return norm

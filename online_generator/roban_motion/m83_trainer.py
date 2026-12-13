@@ -161,7 +161,9 @@ class M83Learner:
     ):
         """根据预测/当前状态查询统一解析地形：A 组返回 Dense 2×41×31，B/C 组返回 Sparse 68D 与足底诊断。"""
         if self.wm_type == "dense":
-            dense = terr_obj.query_dense_grid((state[0], state[1]), surrogate_grad=surrogate_grad)
+            # 只控制圆柱边缘的水平位置与航向代理导数，真实柱顶、Root 相对高度和时间链不变。
+            edge = surrogate_grad and self.cfg.get("dense_edge_surrogate", True)
+            dense = terr_obj.query_dense_grid((state[0], state[1]), surrogate_grad=edge)
             if not need_sole_diag:
                 return dense, None
             fp, fr, _, _ = self.env.terrain_reward.foot_state(state)
