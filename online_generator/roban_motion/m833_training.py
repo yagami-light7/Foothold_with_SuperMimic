@@ -11,7 +11,8 @@ from time import perf_counter, process_time
 if __name__ == "__main__":
     rank = int(os.getenv("LOCAL_RANK", "0"))
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"].split(",")[rank]
-    os.sched_setaffinity(0, range(rank*8, rank*8+8))
+    start_cpu = int(os.environ.get("M833_RANK1_CPU", "8")) if rank else 0
+    os.sched_setaffinity(0, range(start_cpu, start_cpu+8))
 
 import numpy as np
 import torch
@@ -23,10 +24,11 @@ from .m82_validation import write_csv
 from .m831_training import capture, restore
 from .m832_perf import graph_stats, physics
 from .m833_learner import FLAGS, PHASES, SPEC, setup
-from .m833_sync import rollout_steps
+from .m833_sync import rollout_steps, shrink_replay
 
 
 COMMIT = os.environ["M832_COMMIT"]
+ORIGINAL = "fb036534e0dcf378b1113968650cb5390234239a"
 RANK = int(os.getenv("RANK", "0"))
 WORLD = int(os.getenv("WORLD_SIZE", "1"))
 BUDGET = SPEC["hours"] * 3600 - SPEC["reserve_seconds"]
@@ -73,9 +75,10 @@ def snapshot(learner, folder, iteration, wall, phase, slot):
     barrier()
 
 
-def resume(learner, folder):
+def resume(learner, folder, *, migrate=False):
     tag = torch.load(folder/"last.pt", map_location="cpu", weights_only=True)
-    if tag["commit"] != COMMIT or tag["world"] != WORLD:
+    expected = ORIGINAL if migrate else COMMIT
+    if tag["commit"] != expected or tag["world"] != WORLD:
         raise RuntimeError("恢复要求相同训练版本及卡数")
     path = folder/f"rank{RANK}_{tag['slot']}.pt"
     saved = torch.load(path, mmap=True, map_location="cpu", weights_only=False)
@@ -83,11 +86,24 @@ def resume(learner, folder):
             or saved["cfg"]["prior"] != SPEC["prior"] or saved["cfg"]["seed"] != SPEC["seed"]+RANK):
         raise RuntimeError("训练分片与恢复索引不一致")
     env = learner.env
+    if migrate:
+        # 仅允许从本次已核验的中断点导入，后续恢复仍要求本轮提交完全匹配。
+        if (WORLD, env.num_envs, tag["iteration"], tag["phase"], saved["iter"]) != (2, 512, 8153, 1, 8153):
+            raise RuntimeError("迁移仅限 M8.3.3 双卡 J8153 到每卡 512 环境")
+        saved = shrink_replay(saved, env.num_envs)
+        if saved["cfg"] != learner.cfg or saved["valid_transitions"] != 5267446:
+            raise RuntimeError("除并行环境数外，配置和原始累计计数必须保持一致")
     env.curriculum.stage = min(4, tag["phase"] + 1)
     env.curriculum.actual_counts.clear()
     restore(learner, saved, 4)
     env.pmg._step_counter = env.total_steps
     verify(learner)
+    if migrate:
+        for opt, n in ((learner.opt_pi, 2059), (learner.opt_wm, 32612), (learner.opt_critic, 130448)):
+            if not opt.state or any(int(state["step"]) != n for state in opt.state.values()):
+                raise RuntimeError("迁移后 Adam 步数不匹配")
+        print(f"rank {RANK} 迁移自 {expected} J8153，B512 回放 {env.replay.size} 行，"
+              f"有效 {env.valid_transitions}，已用 {saved['wall_s']:.3f}s，优化器步数通过", flush=True)
     return saved["iter"], saved["wall_s"], tag["phase"], tag["slot"]
 
 
@@ -148,25 +164,31 @@ def step(learner, i, phase, elapsed, profile, bench):
 def trial(learner, args, monitor):
     env = learner.env
     folder = args.output/"dual_gpu_preflight"
-    initial = [p.detach().clone() for p in learner.pi.parameters()]
     learner.audit = True
-    update(learner, False, False)
-    for p, before in zip(learner.pi.parameters(), initial, strict=True):
-        torch.testing.assert_close(p, before, rtol=0, atol=0)
-    del initial
-    update(learner, True, False)
-    learner.audit = False
-    verify(learner)
+    if args.migrate:
+        index, wall, phase, _ = resume(learner, args.output.parent/"m8_3_3/training", migrate=True)
+    else:
+        index, wall, phase = 2, 0., 1
+        initial = [p.detach().clone() for p in learner.pi.parameters()]
+        update(learner, False, False)
+        for p, before in zip(learner.pi.parameters(), initial, strict=True):
+            torch.testing.assert_close(p, before, rtol=0, atol=0)
+        del initial
+        update(learner, True, False)
+        verify(learner)
     # 每卡一次真实文件往返，恢复后继续采样和训练，临时分片自动释放。
     if WORLD == 2:
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             paths = [tmp, None]
             dist.broadcast_object_list(paths, src=0)
-            snapshot(learner, Path(paths[0]), 2, 0., 1, 0)
+            snapshot(learner, Path(paths[0]), index, wall, phase, 0)
             resume(learner, Path(paths[0]))
             barrier()
-    env.curriculum.stage = 4
+    env.curriculum.stage = 2 if args.migrate else 4
+    learner.set_lr(int(wall))
     update(learner, True, False)
+    learner.audit = False
+    verify(learner)
     start_graphs = graph_stats()
     initial_memory = torch.cuda.memory_allocated()
     before = env.valid_transitions
@@ -177,7 +199,7 @@ def trial(learner, args, monitor):
     barrier()
     start = perf_counter()
     for i in range(1, 81):
-        rows.append(step(learner, i, 3, i, True, True))
+        rows.append(step(learner, i, env.curriculum.stage-1, wall+i, True, True))
     barrier()
     wall = perf_counter()-start
     monitor.stop()
@@ -197,7 +219,8 @@ def trial(learner, args, monitor):
     samples = gather(sample)
     if RANK == 0:
         tps = sum(r["valid"] for r in samples)/max(r["seconds"] for r in samples)
-        meta = dict(commit=COMMIT, batch=args.batch, cards=WORLD, iterations=80, global_tps=tps)
+        meta = dict(commit=COMMIT, batch=args.batch, cards=WORLD, iterations=80, global_tps=tps,
+                    devices=os.environ.get("M833_CARDS"), source_iter=8153 if args.migrate else 0)
         write_csv(folder/f"{WORLD}x{args.batch}.csv", [dict(rank=k, **meta, **r) for k, r in enumerate(samples)])
         print("预检完成", meta, "峰值 MiB", max(r["peak_mib"] for r in samples), flush=True)
 
@@ -209,11 +232,16 @@ def train(learner, args, monitor):
         rows = list(csv.DictReader(f))
     if len(rows) != 2 or any(r["commit"] != COMMIT or float(r["peak_mib"]) >= 22500 for r in rows):
         raise ValueError("需要当前版本的双卡预检及足够显存余量")
+    if any(r["devices"] != os.environ["M833_CARDS"] or
+           (args.migrate and (r["source_iter"] != "8153" or float(r["peak_mib"]) >= 20000)) for r in rows):
+        raise ValueError("请核对预检物理卡、迁移起点及显存余量")
     estimate = float(rows[0]["global_tps"])
     env = learner.env
     iteration = phase = slot = 0
     elapsed = 0.
-    if args.resume:
+    if args.migrate:
+        iteration, elapsed, phase, slot = resume(learner, args.output.parent/"m8_3_3/training", migrate=True)
+    elif args.resume:
         iteration, elapsed, phase, slot = resume(learner, out)
         if RANK == 0:
             # 上次中断时 CSV 可能领先于已提交的双卡断点。仅回滚本次实验未提交的尾部。
@@ -222,9 +250,11 @@ def train(learner, args, monitor):
                 valid_rows = [r for r in csv.DictReader(f) if int(r["iteration"]) <= iteration]
             write_csv(path, valid_rows)
             (out/"pause").unlink(missing_ok=True)
+    initial_iter, initial_wall = iteration, elapsed
+    initial_valid = int(sum(x["valid"] for x in gather(dict(valid=env.valid_transitions))))
     if RANK == 0:
-        print("训练版本", COMMIT, "预计有效转移", round(estimate*BUDGET), "各阶段",
-              np.rint(estimate*BUDGET*np.array(SPEC["stage_fractions"])).astype(int), flush=True)
+        print("训练版本", COMMIT, "起始有效转移", initial_valid, "预计新增有效转移", round(estimate*(BUDGET-elapsed)),
+              "剩余各阶段", np.rint(estimate*np.diff(np.maximum(np.r_[0, ENDS], elapsed))).astype(int), flush=True)
     monitor.start()
     barrier()
     origin = perf_counter()-elapsed
@@ -247,7 +277,7 @@ def train(learner, args, monitor):
         total = int(sum(r["valid"] for r in both))
         paused = bool(both[0]["pause"])
         boundary = elapsed >= ENDS[phase]
-        save = boundary or paused or elapsed-last_save >= 600 or iteration == 20
+        save = boundary or paused or elapsed-last_save >= 600 or iteration == initial_iter+20
         if RANK == 0:
             count_keys = ("n_", "episodes", "episode_steps", "cmd", "wm_src", "wm_geo", "real_src", "real_geo")
             merged = {k: int(sum(r[k] for r in both)) for k in row if k.startswith(count_keys)}
@@ -275,7 +305,8 @@ def train(learner, args, monitor):
             if iteration % 20 == 0 or save:
                 stream.flush()
                 print(f"{PHASES[phase]} J{iteration} 有效 {total} 用时 {elapsed:.1f}s "
-                      f"累计 {total/elapsed:.1f} TPS，WM {record['wm_loss']}，Actor {record['pi_loss']}", flush=True)
+                      f"本段 {(total-initial_valid)/(elapsed-initial_wall):.1f} TPS，"
+                      f"WM {record['wm_loss']}，Actor {record['pi_loss']}", flush=True)
         last_wall, last_cpu = elapsed, process_time()
         if boundary:
             verify(learner)
@@ -299,6 +330,9 @@ def train(learner, args, monitor):
 
 
 def run(args):
+    if args.migrate and (args.batch != 512 or WORLD != 2 or args.output.name != "m8_3_3_b512"
+                         or args.physics or args.resume or os.environ.get("M833_CARDS") != "0,7"):
+        raise ValueError("B512 迁移仅限 GPU 0、7 及独立输出目录")
     if args.physics:
         args.group, args.seed, args.flags, args.iters, args.batch = "A_dense", SPEC["seed"], FLAGS, 16, 32
         root = args.output
@@ -314,7 +348,7 @@ def run(args):
     try:
         learner.tcfg["lr_decay_iters"] = BUDGET
         verify(learner)
-        if not args.resume:
+        if not (args.resume or args.migrate):
             collect(learner, learner.tcfg["warmup_steps"])
         print(f"rank {RANK} B{args.batch} 已完成初始加载，准备更新", flush=True)
         if args.bench:
@@ -335,4 +369,5 @@ if __name__ == "__main__":
     parser.add_argument("--physics", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--migrate", action="store_true")
     run(parser.parse_args())

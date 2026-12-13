@@ -118,6 +118,9 @@ def run(out, initial):
     training = out / "training"
     dest = out / "evaluation"
     paths = {k: training/f"{k}.pt" for k in PHASES}
+    if out.name == "m8_3_3_b512":
+        # 适配阶段在原任务内完成，不复制旧模型。
+        paths["adaptation"] = out.parent/"m8_3_3/training/adaptation.pt"
     if not all(p.is_file() for p in paths.values()):
         raise RuntimeError("等待正式训练完成")
     rank, records = {}, {}

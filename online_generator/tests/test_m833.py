@@ -66,3 +66,35 @@ def test_budget_and_commands():
         assert spec.source_category == category
         assert .15 <= spec.step_length <= .25 and .6 <= spec.step_frequency <= 1.
         assert abs(spec.yaw_rate) <= .15 and max(map(abs, spec.delta_z_range)) <= .05
+
+
+def test_shrink_replay():
+    from roban_motion.m833_sync import shrink_replay
+    import pytest
+
+    # 两行四列，环头在中间，同一环境的两张票据共享一个节点。
+    ticks = torch.tensor([[1]*4, [0]*4])
+    clips = torch.arange(4).expand_as(ticks)
+    ones = torch.ones_like(ticks)
+    keys = torch.stack((ticks, ones, clips, ones), dim=-1)
+    links = torch.tensor([[[1, 2]]*4, [[0, 1]]*4], dtype=torch.int32)
+    owner = torch.tensor([[1, 2, 1, 0]]*4, dtype=torch.int32)
+    meta = dict(ptr=1, size=2)
+    ref = dict(**meta, steps=2, keys=keys, links=links, owner=owner, map=owner, free=owner, tags=owner,
+               available=ones[0], low_water=ones[0], offsets=torch.arange(2),
+               payload=((owner > 0).nonzero(as_tuple=True), torch.arange(12)))
+    terrain = dict(**meta, B=4, control_tick=ticks, episode=ones, terrain_version=ones, center_x=clips)
+    replay = dict(**meta, data=dict(f=ticks, episode=ones, terrain_version=ones,
+                                    snap_row=torch.arange(2)[:, None].expand(2, 4)))
+    source = dict(cfg={"training": {"num_envs": 4}}, total_steps=3, valid_transitions=12,
+                  episodes=torch.arange(4), terrain=terrain, replay=replay, reference=ref)
+    target = shrink_replay(source, 2)
+    assert target["valid_transitions"] == 12 and target["total_steps"] == 3
+    assert target["terrain"]["B"] == 2 and source["terrain"]["B"] == 4
+    assert target["reference"]["payload"][1].tolist() == list(range(6))
+    assert target["replay"]["data"]["f"].tolist() == [[1, 1], [0, 0]]
+    assert torch.equal(target["reference"]["offsets"], ref["offsets"])
+    assert source["cfg"]["training"]["num_envs"] == 4
+    ref["owner"][0, 0] += 1
+    with pytest.raises(ValueError, match="引用计数"):
+        shrink_replay(source, 2)

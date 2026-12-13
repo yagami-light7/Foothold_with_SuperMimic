@@ -108,3 +108,47 @@ class Reduction:
             torch.testing.assert_close(flat, torch.stack(parts).mean(0), rtol=1e-5, atol=1e-7)
         for g, chunk in zip(grads, flat.split([g.numel() for g in grads]), strict=True):
             g.copy_(chunk.view_as(g))
+
+
+def shrink_replay(saved, batch):
+    """按环境列裁剪已填满的环，保留全部时间行和原槽号。只处理 CPU 上的载入对象。"""
+    replay, terrain, ref = saved["replay"], saved["terrain"], saved["reference"]
+    old = saved["episodes"].numel()
+    length = ref["steps"]
+    if (old != 2*batch or old != terrain["B"] or old != saved["cfg"]["training"]["num_envs"]
+            or any(x["size"] != length or x["ptr"] != saved["total_steps"] % length
+                   for x in (replay, terrain, ref))):
+        raise ValueError("要求同一控制步的完整双倍批量回放与快照")
+    # 各卡独立随机流。保留 0…B-1，历史票据中的 clip 即本地列号，无需重编码。
+    data = {k: v[:, :batch] for k, v in replay["data"].items()}
+    pool = {k: v[:, :batch] if torch.is_tensor(v) else v for k, v in terrain.items()}
+    pool["B"] = batch
+    nodes = dict(ref)
+    for key in ("map", "tags", "owner", "free", "available", "low_water"):
+        nodes[key] = ref[key][:batch]
+    for key in ("links", "keys"):
+        nodes[key] = ref[key][:, :batch]
+    (envs, slots), payload = ref["payload"]
+    keep = envs < batch
+    nodes["payload"] = (envs[keep], slots[keep]), payload[keep]
+
+    keys = nodes["keys"]
+    if (not (keys[..., 2] == torch.arange(batch)).all() or not (keys[..., 3] == 1).all()
+            or not torch.equal(keys[..., 0], data["f"]) or not torch.equal(pool["control_tick"], data["f"])
+            or not torch.equal(pool["episode"], data["episode"])
+            or not torch.equal(pool["terrain_version"], data["terrain_version"])
+            or not (data["snap_row"] == torch.arange(length)[:, None]).all()):
+        raise ValueError("裁剪后地形、回放、参考时钟或环境编号不一致")
+    # 重新计数每个保留环境的节点引用，避免空槽错位或漏迁移压缩载荷。
+    links = nodes["links"].transpose(0, 1).reshape(batch, -1).long()
+    counts = torch.zeros_like(nodes["owner"])
+    counts.scatter_add_(1, links, torch.ones_like(links, dtype=counts.dtype))
+    indices, packed = nodes["payload"]
+    live = (counts > 0).nonzero(as_tuple=True)
+    if (not torch.equal(counts, nodes["owner"]) or len(packed) != len(live[0])
+            or not all(torch.equal(a, b) for a, b in zip(indices, live, strict=True))
+            or not torch.equal((counts == 0).sum(1), nodes["available"])):
+        raise ValueError("参考节点载荷、空槽或引用计数不匹配")
+    return saved | dict(episodes=saved["episodes"][:batch], terrain=pool, reference=nodes,
+                        replay=replay | {"data": data},
+                        cfg=saved["cfg"] | {"training": saved["cfg"]["training"] | {"num_envs": batch}})
